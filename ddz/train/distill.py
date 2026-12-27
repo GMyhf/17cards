@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections import Counter
 from contextlib import closing, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 
@@ -22,6 +22,7 @@ from ddz.eval.douzero import DouZero
 from ddz.eval.perfect import PerfectDou
 from ddz.eval.public import fixed_bid
 from ddz.nn.model import Model, load_arch_config
+from ddz.nn.partner import partner_targets
 from ddz.obs.csr import segment_log_softmax, segment_owner
 from ddz.obs.encoder import Encoder
 from ddz.search.deadline import SearchPolicy, load_search_profile
@@ -40,7 +41,7 @@ def seed(split, i):
     """Nonoverlapping ranges of the training permutation, below the arena seeds."""
     if not 0 <= i < 2**40:
         raise ValueError('Episode index out of range')
-    return deal_seed(4242, (1 << 58) + ('search', 'validation', 'train').index(split) * 2**40 + i)
+    return deal_seed(4242, (1 << 58) + ('search', 'validation', 'train', 'refine').index(split) * 2**40 + i)
 
 
 def opponent(name, device):
@@ -113,6 +114,7 @@ class Targets:
     private: torch.Tensor
     belief: torch.Tensor
     returns: torch.Tensor
+    partner: torch.Tensor | None = None
 
 
 def search_examples(folder, identity, device):
@@ -214,9 +216,11 @@ def collect(teacher, other, split, start, tables, device):
     return raw
 
 
-def minibatches(raw, batch_size, rng, device):
+def minibatches(raw, batch_size, rng, device, *, partner=False):
     """Shuffle decisions, omitting forced moves but keeping them in the history."""
     lengths = np.diff(raw['offsets'])
+    if partner and 'partner' not in raw:
+        raw['partner'] = partner_targets(raw)
     indices = rng.permutation(np.flatnonzero(lengths > 1))
     support = value_support()
     bins = np.searchsorted(support, raw['targets'])
@@ -246,22 +250,57 @@ def minibatches(raw, batch_size, rng, device):
         mask = counts.sum(1, keepdim=True) > 0
         prior = tensor(raw['beta'][rows]).masked_fill(~mask, -1.e4).softmax(-1)
         belief = .5 * (counts + prior * counts.sum(2, keepdim=True))
-        yield Targets(obs, legal, owner, probs, picks, tensor(raw['private'][rows]), belief, tensor(bins[rows]))
+        yield Targets(obs, legal, owner, probs, picks, tensor(raw['private'][rows]), belief, tensor(bins[rows]),
+                      tensor(raw['partner'][rows]) if partner else None)
 
 
-def losses(model, batch):
+def losses(model, batch, *, auxiliary=False):
     h = model.encode(batch.obs)
     logits = model.logits(h, batch.obs, batch.legal, batch.owner)
     logp = segment_log_softmax(logits, batch.legal.offsets, batch.owner)
     pi = -(batch.probs * logp).sum() / len(batch.picks)
     belief = _compute_belief_loss(model.belief(h), batch.belief)
     value, _ = model.value(h, batch.private)
-    return pi, belief, F.nll_loss(value, batch.returns), logits
+    result = pi, belief, F.nll_loss(value, batch.returns), logits
+    if auxiliary:
+        return (*result, model.partner_head.loss(h, batch.partner))
+    return result
+
+
+def initialize(folder):
+    """Load a matched P6 actor and training-only heads without sharing storage."""
+    policy, meta = arena.load_policy(folder / 'policy.pt', torch.device('cpu'))
+    value = torch.load(folder / 'critic.pt', map_location='cpu', weights_only=True)
+    if (policy.cfg.arch_profile != 'unified_v1' or meta['trained_rule'] != RULE
+            or value['policy'] != meta['sha256'] or meta['schema'] != 'ddz_policy_v1.2'):
+        raise ValueError('Expected a matching unified_v1 policy and critic for classic_rob_v1')
+    model = Model(policy.cfg)
+    state = dict(policy.state_dict())
+    for head in ('critic', 'partner'):
+        if head in value:
+            state.update({head + '_head.' + k: v for k, v in value[head].items()})
+    model.load_state_dict(state, strict=True)
+    if not all(p.requires_grad and torch.isfinite(p).all() for p in model.parameters()):
+        raise ValueError('Expected finite, fully trainable initialization')
+    return model, policy, meta
+
+
+def extend_inputs(model):
+    """Start with exactly the P6-1 mapping, including its trained critic."""
+    if model.cfg.play_head != 'hand_after_unified_v1':
+        raise ValueError('Expected a P6-1 student')
+    new = Model(replace(model.cfg, play_head='hand_after_unified_counts'))
+    old = model.state_dict()
+    weights = new.state_dict()
+    for key in ('trunk.in_proj.weight', 'play_head.candidate.0.weight'):
+        old[key] = F.pad(old[key], (0, weights[key].shape[1] - old[key].shape[1]))
+    new.load_state_dict({**old, **{k: v for k, v in weights.items() if k.startswith('partner_head.')}})
+    return new
 
 
 class Student:
-    def __init__(self, arch, device, lr):
-        self.model = Model(load_arch_config(arch)).to(device)
+    def __init__(self, arch, device, lr, *, model=None):
+        self.model = (Model(load_arch_config(arch)) if model is None else model).to(device)
         self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=lr, weight_decay=1.e-4,
                                            fused=device.type == 'cuda')
         self.steps = 0
@@ -271,8 +310,11 @@ class Student:
         self.optimizer.param_groups[0]['lr'] = lr
         self.optimizer.zero_grad(set_to_none=True)
         with torch.autocast('cuda', dtype=torch.bfloat16, enabled=batch.picks.is_cuda):
-            pi, belief, value, _ = losses(self.model, batch)
+            pi, belief, value, _, *extra = losses(
+                self.model, batch, auxiliary=hasattr(self.model, 'partner_head'))
             loss = pi + .2 * belief + .2 * value
+            if extra:
+                loss = loss + .02 * extra[0]
             if search is not None:
                 obs, legal, moves = search
                 logits = self.model.logits(self.model.encode(obs), obs, legal)
@@ -283,4 +325,4 @@ class Student:
         self.optimizer.step()
         self.steps += 1
         self.rows += len(batch.picks)
-        return torch.stack([pi, belief, value]).detach()
+        return torch.stack([pi, belief, value, *extra]).detach()

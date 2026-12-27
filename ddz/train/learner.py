@@ -15,7 +15,7 @@ from ddz.env.types import ActorBatch, CSR
 from ddz.nn.export import PolicyOnly
 from ddz.nn.model import Model
 from ddz.nn.joint import JointModel
-from ddz.obs.csr import segment_entropy, segment_log_softmax
+from ddz.obs.csr import segment_entropy, segment_log_softmax, segment_owner
 from ddz.train.collector import TrainBatch
 from ddz.train.landlord_focus import anchor_penalty, focus_weights
 from ddz.train.curriculum import TrainingPlan, allowed_scores, teacher_targets
@@ -40,6 +40,9 @@ class LearnerConfig:
     grad_clip_norm: float = 1.0
     use_bf16: bool = True
     use_compile: bool = False
+    partner_loss_coef: float = 0.
+    beta_play: float = 0.
+    beta_bid: float = 0.
 
 
 @dataclass
@@ -72,6 +75,7 @@ class TrainStats:
     high_value_rmse: float | None
     high_adv_clip_frac: float | None
     loss_anchor: float
+    reference_stats: dict | None = None
 
 
 def balanced_minibatches(rows: int, limit: int) -> list[int]:
@@ -111,7 +115,13 @@ def _slice_csr_gpu(
     Passing CPU-known `total_a` into repeat_interleave(..., output_size=total_a) avoids any
     hidden CUDA stream synchronization.
     """
-    device = legal_rec_g.device
+    flat_idx, off, owner = _csr_indices(offsets_g, sub_idx_g, total_a)
+    return legal_rec_g[flat_idx], off, owner
+
+
+def _csr_indices(offsets_g, sub_idx_g, total_a):
+    """Keep legal actions and cached reference log probabilities in lockstep."""
+    device = offsets_g.device
     sub_B = int(sub_idx_g.shape[0])
     starts = offsets_g[sub_idx_g]
     ends = offsets_g[sub_idx_g + 1]
@@ -131,7 +141,18 @@ def _slice_csr_gpu(
         - new_off_i64[owner]
         + starts[owner]
     )
-    return legal_rec_g[flat_idx], new_off_i64.to(torch.int32), owner
+    return flat_idx, new_off_i64.to(torch.int32), owner
+
+
+def cold_penalty(lp, ref_lp, owner, play, entropy, beta_play, beta_bid):
+    """Mean over states of phase-weighted KL(current || cold), in nats."""
+    divergence = lp.new_zeros(len(play)).scatter_add_(
+        0, owner, lp.exp() * (lp - ref_lp.detach()))
+    loss = (torch.where(play, beta_play, beta_bid) * divergence).mean()
+    with torch.no_grad():
+        mask = torch.stack((play, ~play)).float()
+        totals = torch.stack((mask.sum(1), mask @ entropy, mask @ divergence))
+    return loss, totals
 
 
 def _compute_belief_loss(
@@ -262,6 +283,8 @@ class Learner:
         value_weights: torch.Tensor | None,
         teacher_picks: torch.Tensor | None,
         teacher_weights: torch.Tensor | None,
+        partner: torch.Tensor | None = None,
+        cold_lp: torch.Tensor | None = None,
     ) -> Tuple[
         torch.Tensor,
         torch.Tensor,
@@ -272,6 +295,7 @@ class Learner:
         torch.Tensor,
         torch.Tensor,
         torch.Tensor,
+        torch.Tensor | None,
     ]:
         obs = ActorBatch(cards=cards, public=pub, hist=hist, mask=mask)
         csr = CSR(rec=rec, offsets=off)
@@ -299,7 +323,8 @@ class Learner:
         else:
             l_v = (F.nll_loss(v_logp.float(), tbin, reduction="none") * value_weights).mean()
         l_b = _compute_belief_loss(beta.float(), bt)
-        ent = segment_entropy(log_probs, off, owner=owner).mean()
+        entropies = segment_entropy(log_probs, off, owner=owner)
+        ent = entropies.mean()
 
         loss = (
             l_pi
@@ -307,7 +332,14 @@ class Learner:
             + self.cfg.belief_loss_coef * l_b
             - self.cfg.entropy_coef * ent
         )
+        if partner is not None:
+            loss = loss + self.cfg.partner_loss_coef * self.model.partner_head.loss(h.float(), partner)
         l_anchor = loss.new_zeros(())
+        phase_stats = None
+        if cold_lp is not None:
+            l_anchor, phase_stats = cold_penalty(log_probs, cold_lp, owner, pub[:, 3].bool(),
+                                                 entropies, self.cfg.beta_play, self.cfg.beta_bid)
+            loss = loss + l_anchor
         if self.landlord_reference is not None:
             ref_lp = segment_log_softmax(ref_logits.float(), off, owner=owner)
             l_anchor = anchor_penalty(pub, owner, ref_lp, log_probs)
@@ -319,7 +351,69 @@ class Learner:
             loss = loss + self.plan.teacher_coef * l_teacher
         kl = (ratio - 1.0 - log_ratio).mean().detach()
         clip_f = ((ratio - 1.0).abs() > self.cfg.clip_eps).float().mean().detach()
-        return loss, l_pi.detach(), l_v.detach(), l_b.detach(), ent.detach(), kl, clip_f, l_teacher.detach(), l_anchor.detach()
+        return (loss, l_pi.detach(), l_v.detach(), l_b.detach(), ent.detach(), kl, clip_f,
+                l_teacher.detach(), l_anchor.detach(), phase_stats)
+
+    @torch.no_grad()
+    def reference_log_probs(self, reference, obs, rec, offsets, offsets_np, hist_lengths):
+        """One FP32 pass per generation, in original replay order before shuffling."""
+        if reference.training or any(p.requires_grad for p in reference.parameters()):
+            raise ValueError("Expected a frozen reference policy")
+        output = torch.empty(len(rec), dtype=torch.float32, device=rec.device)
+        i = 0
+        while i < len(obs.cards):
+            a = int(offsets_np[i])
+            cap = np.searchsorted(offsets_np, a + self.cfg.microbatch_max_actions, side='right') - 1
+            j = min(len(obs.cards), i + self.cfg.microbatch_max_states, max(i + 1, int(cap)))
+            b = int(offsets_np[j])
+            h = max(1, int(hist_lengths[i:j].max()))
+            x = ActorBatch(obs.cards[i:j], obs.public[i:j], obs.hist[i:j, :h], obs.mask[i:j, :h])
+            csr = CSR(rec[a:b], (offsets[i:j+1] - a).int())
+            owner = segment_owner(csr.offsets, total_actions=b-a)
+            logits = reference.act_logits(x, csr, owner=owner)
+            output[a:b] = segment_log_softmax(logits, csr.offsets, owner=owner)
+            i = j
+        if not torch.isfinite(output).all():
+            raise FloatingPointError('Non-finite reference log probabilities')
+        return output
+
+    def warm_value(self, batch: TrainBatch, lr: float):
+        """Fit only the critic. Cache detached features across value epochs."""
+        if batch.num_liveness_faults or not batch.num_rows:
+            raise ValueError("Incomplete value batch")
+        for group in self.optimizer.param_groups:
+            group['lr'] = lr
+        dev = self.device
+        pub, priv, target = (x.to(dev) for x in (batch.public, batch.private, batch.targets))
+        bins = torch.searchsorted(self._support_i64, target).clamp_max(len(self._support_i64)-1)
+        if not (self._support_i64[bins] == target).all():
+            raise ValueError('Return outside critic support')
+        self.model.eval()
+        sizes = balanced_minibatches(batch.num_rows, self.cfg.minibatch_states)
+        features = []
+        with torch.no_grad(), torch.amp.autocast('cuda', dtype=torch.bfloat16, enabled=self.use_bf16):
+            for i in range(0, batch.num_rows, self.cfg.microbatch_max_states):
+                sl = slice(i, i+self.cfg.microbatch_max_states)
+                obs = ActorBatch(*(x[sl].to(dev) for x in (batch.cards, batch.public, batch.hist, batch.mask)))
+                features.append(self.model.encode(obs))
+        h = torch.cat(features)
+        self.model.critic_head.train()
+        total = h.new_zeros((), dtype=torch.float32)
+        for _ in range(self.cfg.ppo_epochs):
+            order = torch.as_tensor(self._rng.permutation(batch.num_rows), device=dev)
+            for idx in order.split(sizes):
+                self.optimizer.zero_grad(set_to_none=True)
+                with torch.amp.autocast('cuda', dtype=torch.bfloat16, enabled=self.use_bf16):
+                    logp, _ = self.value(h[idx], priv[idx], pub[idx])
+                    loss = F.nll_loss(logp, bins[idx])
+                if not torch.isfinite(loss):
+                    raise FloatingPointError('Non-finite value loss')
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(self.model.critic_head.parameters(), self.cfg.grad_clip_norm,
+                                               error_if_nonfinite=True)
+                self.optimizer.step()
+                total += loss.detach() * len(idx)
+        return total.item() / (batch.num_rows * self.cfg.ppo_epochs), len(sizes) * self.cfg.ppo_epochs
 
     @torch.inference_mode()
     def _compute_old_v_gpu(
@@ -370,7 +464,8 @@ class Learner:
         )
         return old_v_g.cpu()
 
-    def update(self, batch: TrainBatch, *, generation: int | None = None, teacher=None) -> TrainStats:
+    def update(self, batch: TrainBatch, *, generation: int | None = None, teacher=None,
+               learning_rate: float | None = None, reference=None) -> TrainStats:
         if batch.num_liveness_faults:
             raise ValueError("Cannot update a batch containing liveness faults")
         N = batch.num_rows
@@ -388,8 +483,11 @@ class Learner:
                 started = time.perf_counter()
                 labels = teacher_targets(batch, teacher, self.plan, generation)
                 teacher_s = time.perf_counter() - started
+            rate = self.plan.rate(generation) if learning_rate is None else learning_rate
+            if not math.isfinite(rate) or rate < 0:
+                raise ValueError("Expected nonnegative learning rate")
             for group in self.optimizer.param_groups:
-                group["lr"] = self.plan.rate(generation)
+                group["lr"] = rate
         t0 = time.perf_counter()
 
         # Keep lightweight integer metadata on CPU for zero-sync microbatch sizing & hist trimming
@@ -418,6 +516,10 @@ class Learner:
         targets_g = batch.targets.to(dev, dtype=torch.int64, non_blocking=True)
         teacher_picks = labels.picks.to(dev) if labels else None
         teacher_weights = labels.weights.to(dev) if labels else None
+        partner = None
+        if self.cfg.partner_loss_coef:
+            from ddz.nn.partner import partner_targets
+            partner = torch.from_numpy(partner_targets(batch)).to(dev, non_blocking=True)
         high = (pub_g[:, 3] == 1) & (pub_g[:, 35:38].sum(1) >= 2)
         value_weights = None
         if self.plan and self.plan.high_value_weight != 1:
@@ -426,6 +528,15 @@ class Learner:
 
         # 1. Frozen V_{phi_0} on GPU
         old_v_g = self._compute_old_v_gpu(cards_g, pub_g, hist_g, mask_g, priv_g, row_hist_len_np)
+        if bool(self.cfg.beta_play or self.cfg.beta_bid) != (reference is not None):
+            raise ValueError('Reference policy and KL coefficients must be supplied together')
+        cold_lp = None
+        if reference is not None:
+            if self.landlord_reference is not None:
+                raise ValueError('Incompatible reference policies')
+            cold_lp = self.reference_log_probs(reference, ActorBatch(cards_g, pub_g, hist_g, mask_g),
+                                               rec_g, offsets_g, offsets_np, row_hist_len_np)
+            phase_totals = torch.zeros(3, 2, device=dev)
         t1 = time.perf_counter()
         old_v_s = t1 - t0
 
@@ -507,6 +618,8 @@ class Learner:
                 mb_clip_t = zero_s.clone()
                 mb_teacher_t = zero_s.clone()
                 mb_anchor_t = zero_s.clone()
+                if reference is not None:
+                    mb_phases = torch.zeros_like(phase_totals)
 
                 # Split logical minibatch into GPU microbatches along state boundaries (pure CPU ints)
                 sub_pos = 0
@@ -535,9 +648,10 @@ class Learner:
                         hist_mb = hist_g[sub_idx_g]
                         mask_mb = mask_g[sub_idx_g]
 
-                    rec_mb, off_mb, owner_mb = _slice_csr_gpu(rec_g, offsets_g, sub_idx_g, act_cnt)
+                    action_idx, off_mb, owner_mb = _csr_indices(offsets_g, sub_idx_g, act_cnt)
+                    rec_mb = rec_g[action_idx]
 
-                    loss, l_pi, l_v, l_b, ent, kl, clip_f, l_teacher, l_anchor = self._fwd_loss_fn(
+                    loss, l_pi, l_v, l_b, ent, kl, clip_f, l_teacher, l_anchor, phase = self._fwd_loss_fn(
                         cards_g[sub_idx_g],
                         pub_g[sub_idx_g],
                         hist_mb,
@@ -554,7 +668,11 @@ class Learner:
                         value_weights[sub_idx_g] if value_weights is not None else None,
                         teacher_picks[sub_idx_g] if labels else None,
                         teacher_weights[sub_idx_g] if labels else None,
+                        partner[sub_idx_g] if partner is not None else None,
+                        cold_lp[action_idx] if cold_lp is not None else None,
                     )
+                    if phase is not None:
+                        mb_phases += phase
                     (loss * weight).backward()
 
                     with torch.no_grad():
@@ -587,6 +705,8 @@ class Learner:
                 self.optimizer.step()
                 updated_rows += mb_B
                 opt_steps += 1
+                if reference is not None:
+                    phase_totals += mb_phases
 
                 with torch.no_grad():
                     tot_loss_t.add_(mb_loss_t, alpha=mb_B)
@@ -627,7 +747,14 @@ class Learner:
 
         update_s = time.perf_counter() - t1
         inv = 1.0 / max(1, updated_rows)
+        diagnostics = None
+        if reference is not None:
+            counts, entropies, penalties = phase_totals.tolist()
+            diagnostics = {f'{key}_{phase}': values[i] / max(1, counts[i])
+                           for i, phase in enumerate(('play', 'bid'))
+                           for key, values in (('entropy', entropies), ('kl_cold', penalties))}
         return TrainStats(
+            reference_stats=diagnostics,
             loss_total=stats_vals[0] * inv,
             loss_pi=stats_vals[1] * inv,
             loss_v=stats_vals[2] * inv,

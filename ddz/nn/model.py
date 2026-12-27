@@ -98,10 +98,14 @@ class Model(nn.Module):
         if cfg.arch_profile in ("unified_v1", "unified_v1_small"):
             from ddz.nn.unified import RoleTrunk, UnifiedPlayHead
 
-            if cfg.history_id != f"gru{cfg.history_dim}_full" or cfg.play_head != "hand_after_unified_v1":
+            counts = cfg.play_head == "hand_after_unified_counts"
+            if cfg.history_id != f"gru{cfg.history_dim}_full" or not (counts or cfg.play_head == "hand_after_unified_v1"):
                 raise ValueError("Unified profiles require matching GRU history and unified play head")
-            self.trunk = RoleTrunk(trunk_in, cfg.trunk_dim, cfg.num_res_blocks)
-            self.play_head = UnifiedPlayHead(cfg.trunk_dim, cfg.action_dim, cfg.hand_after_dim)
+            self.trunk = RoleTrunk(trunk_in, cfg.trunk_dim, cfg.num_res_blocks, counts=counts)
+            self.play_head = UnifiedPlayHead(cfg.trunk_dim, cfg.action_dim, cfg.hand_after_dim, counts=counts)
+            if counts:
+                from ddz.nn.partner import PartnerHead
+                self.partner_head = PartnerHead(cfg.trunk_dim)
         else:
             self.trunk = StateTrunk(trunk_in, cfg.trunk_dim, cfg.num_res_blocks)
             self.play_head = PlayHead(
@@ -202,5 +206,6 @@ class Model(nn.Module):
             "belief_head": bel_p,
             "critic_head": cri_p,
             "deploy": deploy_p,
-            "total": deploy_p + cri_p,
+            **({"partner_head": cnt(self.partner_head)} if hasattr(self, "partner_head") else {}),
+            "total": deploy_p + cri_p + (cnt(self.partner_head) if hasattr(self, "partner_head") else 0),
         }
