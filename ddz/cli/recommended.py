@@ -6,6 +6,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import re
+import sys
 
 from filelock import FileLock
 import torch
@@ -18,6 +19,9 @@ HOME = Path('runs/p5-2/release')
 BASE = Path('runs/p5-2/p5-139533/policy_latest.pt')
 BASE_HASH = '722c89daceb06950c4c528f60e77c9fde161b7b1535809a4d27335868001624c'
 FORMAT = 'ddz_advisor_release_v1'
+ADVISOR = Path('runs/advisor')
+H8 = '5e482dc6c5d3651cd63e7d4993c0836e9cb3b837c0aa0c12bae4954bc14380be'
+P53 = 'e2d14a336250e8c64fde35579b6eb21d54f1b31e0c0ab0a23587c9c778d2ced4'
 
 
 def model_path(folder, key):
@@ -53,11 +57,80 @@ def team_label(actor, label, generation, key):
     if any(net is not None and net.control is not None for net in (farmer, landlord)):
         stage = 'P5-3 '
     suffix = ' · '.join(parts)
-    return f'{stage}{label}  {suffix}  |  基础代数 {generation}  |  {key[:10]}'
+    return f'{stage}{label}  {suffix}  |  基础代数 {generation}  |  {key[:12]}'
+
+
+def _manifest():
+    return dict(schema='ddz_advisor_v2', stage='P6-5 8h', policy_sha256=H8,
+                closing_mode='forced_v1', fallback=str(model_path(HOME, P53)))
+
+
+def _load_h8(path, device):
+    actor, meta = load_policy(path, device, expected_sha256=H8)
+    if (meta['trained_rule'] != RULE or meta['schema'] != 'ddz_policy_v1.2'
+            or meta['generation'] != 13864 or actor.cfg.arch_profile != 'unified_v1'
+            or actor.cfg.play_head != 'hand_after_unified_counts'):
+        raise ValueError('Unexpected P6-5 policy')
+    return actor
+
+
+def _fallback(root, device):
+    actor, meta = load_policy(model_path(root/HOME, P53), device, expected_sha256=P53)
+    if (meta['trained_rule'] != RULE or meta['schema'] != 'ddz_team_v3'
+            or meta['generation'] != 139533 or getattr(actor, 'cover', 'off') != 'off'):
+        raise ValueError('Unexpected P5-3 policy')
+    return actor, team_label(actor, '回退版', meta['generation'], P53)
+
+
+def publish_advisor(root=ROOT):
+    """Install only the accepted blind-final snapshot. Switch the pointer last."""
+    gate = (root/'runs/p6-5/blind-final/gate.json').read_bytes()
+    if sha256(gate).hexdigest() != 'b84ce3e473cc785455694fb391afed8f7dce95c636b834dde661c8f74aa6a063':
+        raise ValueError('Expected the verified P6-5 blind-final acceptance result')
+    _fallback(root, 'cpu')
+    data = (root/'runs/p6-5/a8/rl/h8/policy.pt').read_bytes()
+    if sha256(data).hexdigest() != H8:
+        raise ValueError('P6-5 source checksum mismatch')
+    dest = model_path(root/ADVISOR, H8)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix('.pt.tmp')
+    try:
+        tmp.write_bytes(data)
+        _load_h8(tmp, 'cpu')
+        tmp.replace(dest)
+    finally:
+        tmp.unlink(missing_ok=True)
+    atomic_json(dest.parent/'active.json', _manifest())
 
 
 def load_recommended(device, root=ROOT):
-    """Verify exactly the bytes being loaded. Never initialize a random model."""
+    """Only the two pins are eligible once the new release is installed."""
+    folder = root/ADVISOR
+    # Only installations predating P5-3 may use the legacy release history.
+    if not folder.exists():
+        try:
+            old = json.loads((root/HOME/'active.json').read_text())
+        except (OSError, ValueError):
+            old = None
+        if (isinstance(old, dict) and old.get('schema') == FORMAT and old.get('base') == BASE_HASH
+                and isinstance(old.get('policies'), list) and P53 not in old['policies']):
+            return _load_v1(device, root)
+    try:
+        active = json.loads((folder/'active.json').read_text())
+        if active != _manifest():
+            raise ValueError('推荐清单与已验收版本不匹配')
+        actor = _load_h8(model_path(folder, H8), device)
+        actor.closing_mode = active['closing_mode']
+        return actor, f"{active['stage']} 推荐版  |  unified_v1  |  第 13864 代  |  {H8[:12]}"
+    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+        print(f'  [警告] P6-5 推荐版校验失败，尝试回退到 P5-3 {P53[:12]}。{exc}', file=sys.stderr)
+        try:
+            return _fallback(root, device)
+        except (OSError, ValueError, KeyError, RuntimeError) as fallback_error:
+            raise RuntimeError(f'P5-3 回退校验也失败，无法启动。{fallback_error}') from fallback_error
+
+
+def _load_v1(device, root):
     folder = root/HOME
     errors = []
     candidates = []
@@ -74,7 +147,7 @@ def load_recommended(device, root=ROOT):
     for path, key, label in candidates:
         try:
             actor, meta = load_policy(path, device, expected_sha256=key)
-            if meta['trained_rule'] != RULE or actor.cover != 'off':
+            if meta['trained_rule'] != RULE or getattr(actor, 'cover', 'off') != 'off':
                 raise ValueError('Unexpected advisor settings')
         except (OSError, RuntimeError, ValueError, KeyError) as exc:
             errors.append(str(exc))

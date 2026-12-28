@@ -1,5 +1,7 @@
+from dataclasses import replace
 import json
 from pathlib import Path
+from shutil import copyfile
 
 import numpy as np
 import pytest
@@ -86,6 +88,80 @@ def test_recommended_integrity_and_fallback(tmp_path, monkeypatch, capsys):
         recommended.load_recommended(cpu, root)
     with pytest.raises(ValueError, match='identifier'):
         recommended.model_path(folder, '../elsewhere')
+
+
+def test_advisor_v2_verified_copy_and_fixed_fallback(tmp_path, monkeypatch, capsys):
+    base, _, _ = fixture()
+    old = tmp_path/'old.pt'
+    save_policy_only(old, compose(base, certified_close=True), RULE, 139533, 11)
+    monkeypatch.setattr(recommended, 'P53', digest(old))
+    fallback = recommended.model_path(tmp_path/recommended.HOME, recommended.P53)
+    fallback.parent.mkdir(parents=True)
+    old.rename(fallback)
+    folder = tmp_path/recommended.ADVISOR
+    folder.mkdir()
+    candidate = folder/'test.pt'
+    cfg = replace(load_arch_config('unified_v1'), play_head='hand_after_unified_counts')
+    actor = Model(cfg).export_policy()
+    save_policy_only(candidate, actor, RULE, 13864, 12)
+    monkeypatch.setattr(recommended, 'H8', digest(candidate))
+    path = candidate.rename(recommended.model_path(folder, recommended.H8))
+    active = folder/'active.json'
+    active.write_text(json.dumps(recommended._manifest()))
+    loaded, label = recommended.load_recommended('cpu', tmp_path)
+    assert 'P6-5 8h' in label and recommended.H8[:12] in label
+    assert loaded.closing_mode == 'forced_v1' and not hasattr(loaded, 'cover')
+    assert all(torch.equal(v, loaded.state_dict()[k]) for k, v in actor.state_dict().items())
+    for bad in (dict(fallback='../any.pt'), dict(policy_sha256='0'*64), dict(closing_mode='wrong')):
+        active.write_text(json.dumps({**recommended._manifest(), **bad}))
+        assert recommended.P53[:12] in recommended.load_recommended('cpu', tmp_path)[1]
+    active.write_text(json.dumps(recommended._manifest()))
+    path.write_bytes(b'truncated')
+    loaded, label = recommended.load_recommended('cpu', tmp_path)
+    assert recommended.P53[:12] in label and loaded.certified_close
+    assert getattr(loaded, 'closing_mode', 'off') == 'off' and '回退' in capsys.readouterr().err
+    active.unlink()
+    assert recommended.P53[:12] in recommended.load_recommended('cpu', tmp_path)[1]
+    fallback.write_bytes(b'truncated')
+    with pytest.raises(RuntimeError, match='回退校验'):
+        recommended.load_recommended('cpu', tmp_path)
+
+
+def test_explicit_policy_never_initializes_missing_weights(tmp_path):
+    from ddz.cli.advisor import load_policy_from_path
+    path = tmp_path/'policy.pt'
+    with pytest.raises(FileNotFoundError):
+        load_policy_from_path(path, 'small_v1', 'cpu')
+    save_policy_only(path, Model(load_arch_config('small_v1')).export_policy(), RULE, 5, 10)
+    key = digest(path)
+    raw = torch.load(path, map_location='cpu', weights_only=True)
+    raw['model'].popitem()
+    torch.save(raw, path)
+    with pytest.raises(RuntimeError, match='Missing key'):
+        load_policy_from_path(path, 'small_v1', 'cpu')
+    with pytest.raises(ValueError, match='checksum'):
+        load_policy_from_path(path, 'small_v1', 'cpu', expected_sha256=key)
+    with pytest.raises(ValueError, match='checksum'):
+        load_policy_from_path(path.rename(tmp_path/(key+'.pt')), 'small_v1', 'cpu')
+
+
+def test_publish_and_recover_real_blind_final(tmp_path, capsys):
+    files = (Path('runs/p6-5/blind-final/gate.json'), Path('runs/p6-5/a8/rl/h8/policy.pt'),
+             recommended.model_path(recommended.HOME, recommended.P53))
+    if not all((recommended.ROOT/p).is_file() for p in files):
+        pytest.skip('Local blind-final assets unavailable')
+    for p in files:
+        (tmp_path/p).parent.mkdir(parents=True, exist_ok=True)
+        copyfile(recommended.ROOT/p, tmp_path/p)
+    recommended.publish_advisor(tmp_path)
+    actor, label = recommended.load_recommended('cpu', tmp_path)
+    assert '5e482dc6c5d3' in label and actor.closing_mode == 'forced_v1'
+    primary = recommended.model_path(tmp_path/recommended.ADVISOR, recommended.H8)
+    assert digest(primary) == digest(tmp_path/files[1])
+    primary.write_bytes(b'corrupt copy')
+    actor, label = recommended.load_recommended('cpu', tmp_path)
+    assert 'P5-3' in label and 'e2d14a336250' in label and actor.certified_close
+    assert '回退' in capsys.readouterr().err
 
 
 def test_chain_release_requires_matching_closing_engine(tmp_path, monkeypatch):

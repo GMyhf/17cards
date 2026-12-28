@@ -366,11 +366,13 @@ def test_advisor_compact_dx_input_and_formatting():
     assert _fmt_action(rocket) == "王炸[X D]"
 
 
-def test_cli_q_plays_queen_and_exit_quits(monkeypatch):
+def test_cli_q_plays_queen_and_exit_quits(monkeypatch, tmp_path):
     import argparse
     import pytest
     from ddz.cli.advisor import run_advisor
     from ddz.cli.play import prompt_human_play
+    from ddz.nn.model import Model, load_arch_config
+    from ddz.train.checkpoint import save_policy_only
 
     # 1. play.py: 'q' plays single Q, 'a' plays single A, 'exit' raises KeyboardInterrupt
     hand = parse_cards_text("Q A 2")
@@ -407,8 +409,10 @@ def test_cli_q_plays_queen_and_exit_quits(monkeypatch):
         "exit",               # seat 0 exits cleanly
     ])
     monkeypatch.setattr("builtins.input", lambda _: next(inputs))
+    path = tmp_path / 'policy.pt'
+    save_policy_only(path, Model(load_arch_config('small_v1')).export_policy(), 'classic_rob_v1', 1, 1)
     args = argparse.Namespace(
-        checkpoint="__nonexistent_init__.pt",
+        checkpoint=str(path),
         arch="small_v1",
         rule="classic_rob_v1",
         search_profile="none",

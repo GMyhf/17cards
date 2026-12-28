@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+import re
+import sys
 from typing import Sequence, Tuple
 
 import numpy as np
@@ -11,11 +13,11 @@ from ddz.env.public_tracker import PublicTableTracker
 from ddz.env.rules import DECK_COUNTS, KIND_CN_NAMES, parse_cards_text
 from ddz.env.types import Action, ActionKind, DoubleState, Phase
 from ddz.nn.export import PolicyOnly, SPECIALIST_SCHEMAS, TEAM_SCHEMAS
-from ddz.nn.model import ArchConfig, Model, load_arch_config
 from ddz.search.deadline import SearchDecision, SearchPolicy, load_search_profile
 from ddz.search.landlord import BOMBS
 from ddz.search.sampler import summarize_belief
 from ddz.search.watchdog import TimedSearch
+from ddz.train.arena import load_policy
 
 # Online advisor compact display: X = 小王, D = 大王
 ADVISOR_RANK_NAMES: Tuple[str, ...] = (
@@ -58,53 +60,28 @@ def load_policy_from_path(
     ckpt_path: Path,
     default_arch: str,
     device: torch.device,
+    *,
+    expected_sha256: str | None = None,
 ) -> Tuple[PolicyOnly, str]:
     if ckpt_path == Path("recommended"):
         from ddz.cli.recommended import load_recommended
         return load_recommended(device)
-    if not ckpt_path.exists():
-        cfg = load_arch_config(default_arch)
-        pol = Model(cfg).export_policy().to(device).eval()
-        return pol, f"{default_arch} (未训练初始权重 - 未找到 {ckpt_path})"
-
-    raw = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
-    if raw.get("schema") in SPECIALIST_SCHEMAS:
-        from ddz.train.arena import load_policy
-        pol, info = load_policy(ckpt_path, device)
-        version = "地主和双农专项" if info["schema"] != "ddz_landlord_v1" else "地主专项"
-        if getattr(pol, 'schema', None) == 'ddz_team_v2':
+    # The artifact supplies its own architecture. A content-addressed filename
+    # also pins the bytes when the user explicitly selects a release.
+    key = ckpt_path.stem.lower() if re.fullmatch(r"[0-9a-fA-F]{64}", ckpt_path.stem) else None
+    if key and expected_sha256 is not None and key != expected_sha256:
+        raise ValueError("Policy filename and checksum disagree")
+    pol, info = load_policy(ckpt_path, device, expected_sha256=key or expected_sha256)
+    if info["schema"] == "ddz_team_v3":
+        from ddz.cli.recommended import team_label
+        return pol, team_label(pol, "指定版", info["generation"], info["sha256"])
+    version = ""
+    if info["schema"] in SPECIALIST_SCHEMAS:
+        version = "地主专项" if info["schema"] == "ddz_landlord_v1" else "地主和双农专项"
+        if info["schema"] == "ddz_team_v2":
             version = "地主专项 P4-2，双农冻结"
-        elif getattr(pol, 'schema', None) == 'ddz_team_v3':
-            from ddz.cli.recommended import team_label
-            return pol, team_label(pol, '指定版', info['generation'], info['sha256'])
-        return pol, (f"{pol.cfg.arch_profile} | {ckpt_path.name} "
-                     f"({version}，基础代数 {info['generation']})")
-    if "arch_cfg" in raw:
-        ac = raw["arch_cfg"]
-        cfg = ArchConfig(
-            arch_profile=str(ac["arch_profile"]),
-            history_id=str(ac["history_id"]),
-            play_head=str(ac["play_head"]),
-            history_dim=int(ac["history_dim"]),
-            trunk_dim=int(ac["trunk_dim"]),
-            num_res_blocks=int(ac["num_res_blocks"]),
-            action_dim=int(ac["action_dim"]),
-            hand_after_dim=int(ac["hand_after_dim"]),
-            bid_hidden=int(ac["bid_hidden"]),
-            belief_hidden=int(ac["belief_hidden"]),
-            critic_hidden=tuple(int(x) for x in ac["critic_hidden"]),
-            num_value_bins=int(ac.get("num_value_bins", 85)),
-        )
-    else:
-        cfg = load_arch_config(default_arch)
-
-    model = Model(cfg)
-    model.load_state_dict(raw.get("model", raw), strict=False)
-    pol = model.export_policy().to(device).eval()
-    gen = raw.get("generation", "?")
-    rows = raw.get("total_rows", 0)
-    label = f"{cfg.arch_profile} | {ckpt_path.name} (gen={gen}, rows={rows/1e6:.2f}M)"
-    return pol, label
+    return pol, (f"{pol.cfg.arch_profile} | {ckpt_path.name} {version} "
+                 f"(gen={info['generation']}, {info['sha256'][:12]})")
 
 
 def _print_hud(tracker: PublicTableTracker) -> None:
@@ -359,18 +336,20 @@ def _declaration(matches):
 
 
 def run_advisor(args: argparse.Namespace) -> None:
-    device = torch.device(
+    requested_device = torch.device(
         args.device if args.device != "auto" else ("cuda" if torch.cuda.is_available() else "cpu")
     )
     ckpt_path = Path(args.checkpoint)
     if args.search_profile == "matchup-champion":
         from ddz.cli.matchup_champion import ROOT, current, profile as selected_profile
-        profile = selected_profile(ROOT, current(ROOT))
+        requested_profile = selected_profile(ROOT, current(ROOT))
     else:
-        profile = load_search_profile(args.search_profile)
-    isolated = profile.max_worlds > 0 and args.watchdog
+        requested_profile = load_search_profile(args.search_profile)
+    gpu_search = getattr(args, 'gpu_search', False)
 
     def load_engine():
+        device, profile = requested_device, requested_profile
+        isolated = profile.max_worlds > 0 and args.watchdog
         policy, label = load_policy_from_path(ckpt_path, args.arch, torch.device("cpu") if isolated else device)
         cover = getattr(args, 'farmer_cover', None)
         if cover is not None:
@@ -379,31 +358,45 @@ def run_advisor(args: argparse.Namespace) -> None:
             policy.cover = cover
         if getattr(policy, 'cover', 'off') != 'off':
             label += f" | 实验性上家残局防守 {policy.cover}"
+        closing = getattr(policy, 'closing_mode', 'off')
+        if closing != 'off' and (args.finish_guard or args.rule != 'classic_rob_v1'):
+            raise ValueError("推荐版确定性收尾仅支持 classic_rob_v1，且不能叠加 --finish-guard")
+        label += f"  |  closing_mode={closing}"
         if isolated:
-            engine = TimedSearch(policy, profile, device, args.finish_guard)
-        else:
-            engine = SearchPolicy(policy, profile, device=device, finish_guard=args.finish_guard)
-            engine.warmup()
-        return policy, label, engine
+            try:
+                if gpu_search and not torch.cuda.is_available():
+                    raise RuntimeError("CUDA 不可用")
+                engine = TimedSearch(policy, profile, device, args.finish_guard, closing_mode=closing)
+                return policy, f"{label}  |  {device}  |  {profile.profile_id}  |  watchdog", engine, True
+            except Exception as exc:
+                if not gpu_search:
+                    raise
+                reason = str(exc).strip().splitlines() or [type(exc).__name__]
+                print(f"  [警告] GPU 搜索启动失败，已降级为 CPU 纯策略。{reason[-1]}", file=sys.stderr)
+                device, profile = torch.device("cpu"), load_search_profile("none")
+        engine = SearchPolicy(policy, profile, device=device, finish_guard=args.finish_guard,
+                              closing_mode=closing)
+        engine.warmup()
+        mode = "纯策略 FP32" if not profile.max_worlds else profile.profile_id
+        return policy, f"{label}  |  {device}  |  {mode}", engine, False
 
-    policy, model_label, search_pol = load_engine()
+    policy, model_label, search_pol, isolated = load_engine()
     if getattr(args, 'check_model', False):
         if isolated:
             search_pol.close()
-        mode = "纯策略 FP32" if not profile.max_worlds else profile.profile_id
-        print(f"  当前模型  {model_label}  |  {device}  |  {mode}")
+        print(f"  当前模型  {model_label}")
         return
     rng = np.random.default_rng(args.seed)
 
     def reload_weights() -> None:
-        nonlocal policy, model_label, search_pol
-        previous = search_pol
+        nonlocal policy, model_label, search_pol, isolated
+        previous = search_pol if isolated else None
         try:
-            policy, model_label, search_pol = load_engine()
+            policy, model_label, search_pol, isolated = load_engine()
         except (ValueError, RuntimeError, OSError) as exc:
             print(f"  [加载失败，继续使用当前模型] {exc}")
             return
-        if isolated:
+        if previous is not None:
             previous.close()
         print(f"  [已重新加载] {model_label}")
 
@@ -416,7 +409,7 @@ def run_advisor(args: argparse.Namespace) -> None:
     if getattr(args, "screen", False) or getattr(args, "video", None):
         try:
             from ddz.cli.vision import run_vision
-            print(f"  当前模型  {model_label}  |  {device}  |  {profile.profile_id}")
+            print(f"  当前模型  {model_label}")
             run_vision(args, analyze, policy.cfg.uses_gru, _fmt_action)
         except ModuleNotFoundError as exc:
             if exc.name != "cv2":
@@ -436,10 +429,9 @@ def run_advisor(args: argparse.Namespace) -> None:
     print(f"  当前模型: {model_label}")
     if args.finish_guard:
         print("  已启用终结手保护（仅在可证明本手出完已达个人最高分时触发）")
+    profile = search_pol.profile
     if profile.max_worlds:
         print(f"  搜索档位: {profile.profile_id} (宽度={profile.root_width}, 世界={profile.max_worlds}, 残局≤{profile.endgame_cards}张)")
-    else:
-        print(f"  决策方式  纯策略 FP32  |  {device}")
     if profile.profile_id == "landlord8":
         print("  P4-8  多对手收益与风险评估 | 公开牌史识别 | 农民、叫抢和加倍使用原策略")
     elif profile.profile_id == "landlord7":
@@ -697,21 +689,21 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument(
         "--checkpoint",
         type=str,
-        default="runs/classic_large_v1/policy_latest.pt",
+        default="recommended",
         help="传入 recommended 使用已验收版本，或指定模型权重路径",
     )
     parser.add_argument("--check-model", action="store_true", help="加载模型并打印版本后退出")
-    parser.add_argument("--arch", choices=["large_v1", "small_v1"], default="large_v1")
+    parser.add_argument("--arch", help=argparse.SUPPRESS)  # Legacy option. Always use the artifact's config.
     parser.add_argument("--rule", choices=["classic_rob_v1", "dz_fixed_v1"], default="classic_rob_v1")
     parser.add_argument(
         "--search-profile",
         choices=["matchup-champion", "landlord8", "landlord7", "landlord6", "landlord5", "landlord4", "landlord3", "focus3", "adaptive3", "standard3", "fast2", "none"],
-        default="standard3",
         help="matchup-champion (独立挑战冠军), landlord8 (多对手收益与风险), landlord7 (回放收益与主动接牌), landlord6 (高倍跟牌防守与风险校准), landlord5 (高倍首攻和多风格跟牌), landlord4 (持牌推断和高倍风控), landlord3 (三秒地主多路径), focus3 (三秒首攻和农民配合), adaptive3 (三秒批量搜索), standard3 (三秒), fast2 (两秒), none (纯策略)",
     )
     parser.add_argument("--watchdog", action=argparse.BooleanOptionalAction, default=True,
                         help="在独立进程中执行搜索，超时保留最近的完整决策")
-    parser.add_argument("--device", type=str, default="auto")
+    parser.add_argument("--device", type=str, help="默认 cpu")
+    parser.add_argument("--gpu-search", action="store_true", help="启用 CUDA adaptive3 和独立搜索进程")
     parser.add_argument("--farmer-cover", choices=['off','plain','all'],
                         help="实验性上家残局防守。plain 需有非炸弹防守手段，all 也考虑仅能用炸弹拦截的局面")
     parser.add_argument("--finish-guard", action="store_true",
@@ -723,6 +715,14 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--region", metavar="X,Y,W,H", help="指定含标题栏的完整游戏窗口像素区域")
     parser.add_argument("--vision-fps", type=int, default=10, help="识别采样帧率，默认 10")
     args = parser.parse_args(argv)
+    if args.gpu_search:
+        if (args.device not in (None, "cuda") or args.search_profile not in (None, "adaptive3")
+                or not args.watchdog):
+            parser.error("--gpu-search 需要 --device cuda --search-profile adaptive3 --watchdog，参数冲突")
+        args.device, args.search_profile = "cuda", "adaptive3"
+    else:
+        args.device = args.device or "cpu"
+        args.search_profile = args.search_profile or "none"
     if args.screen or args.video:
         if args.rule != "classic_rob_v1":
             parser.error("画面识别仅适用于 classic_rob_v1")
@@ -730,7 +730,10 @@ def main(argv: Sequence[str] | None = None) -> None:
             parser.error("--vision-fps 需在 5 到 30 之间")
     elif args.region:
         parser.error("--region 需要 --screen 或 --video")
-    run_advisor(args)
+    try:
+        run_advisor(args)
+    except (OSError, ValueError, RuntimeError, KeyError) as exc:
+        raise SystemExit(f"军师启动或运行失败  {exc}") from exc
 
 
 if __name__ == "__main__":

@@ -15,5 +15,13 @@ wsl.exe -d Ubuntu -u root --cd "%CD%" -- bash tools/best.sh %*
 set "DDZ_RESULT=%ERRORLEVEL%"
 echo.
 if not "%DDZ_RESULT%"=="0" echo [DDZ] 启动或运行失败，错误码 %DDZ_RESULT%。请保留上方的报错信息。
-if /i not "%~1"=="--check-model" if not defined DDZ_NO_PAUSE pause
+if defined DDZ_NO_PAUSE goto done
+:check_args
+if /i "%~1"=="--check-model" goto done
+if "%~1"=="" goto wait_key
+shift
+goto check_args
+:wait_key
+pause
+:done
 endlocal & exit /b %DDZ_RESULT%

@@ -12,7 +12,4 @@ if [[ -n "${DDZ_CHECKPOINT:-}" && "$DDZ_CHECKPOINT" != recommended && ! -f "$DDZ
     exit 1
 fi
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
-# A single table needs only a few CPU milliseconds. Keep the GPU available
-# for training and allow an explicit --device cuda override.
-exec "$python_bin" -m ddz.cli.advisor --checkpoint "${DDZ_CHECKPOINT:-recommended}" \
-    --rule classic_rob_v1 --arch large_v1 --search-profile none --device cpu "$@"
+exec "$python_bin" -m ddz.cli.advisor --checkpoint "${DDZ_CHECKPOINT:-recommended}" "$@"
