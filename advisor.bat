@@ -11,6 +11,8 @@ if /i "%~1"=="--screen" (
     echo [DDZ] 0/T/10=10，X=小王，D=大王，undo=撤回，r=重新加载，exit=退出
 )
 echo.
+rem WSL only receives Windows variables that are listed in WSLENV.
+set "WSLENV=DDZ_PYTHON:DDZ_CHECKPOINT:%WSLENV%"
 wsl.exe -d Ubuntu -u root --cd "%CD%" -- bash tools/best.sh %*
 set "DDZ_RESULT=%ERRORLEVEL%"
 echo.

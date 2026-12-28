@@ -81,7 +81,7 @@ pip install -e ".[dev]"
    *(若需要使用 `--gpu-search` 或训练，只需在 Windows 宿主机安装新版 NVIDIA 显卡驱动即可自动透传至 WSL2，无需在 Ubuntu 内单独安装显卡驱动。)*
 2. 打开 Ubuntu 终端，进入本项目目录（例如 `/mnt/c/path/to/17cards`），按上方 **Linux** 步骤完成虚拟环境创建、依赖安装与 C++ 编译。
 3. 如使用 Windows 一键脚本 `advisor.bat` / `advisor_cv.bat`：
-   - 脚本默认调用 Ubuntu 内的 `/root/.venvs/ddz/bin/python`，若你的虚拟环境在其他路径，请提前设置环境变量 `DDZ_PYTHON`（例如 `set DDZ_PYTHON=/home/<user>/17cards/.venv/bin/python`）或直接用上述虚拟环境路径创建。
+   - 脚本依次查找项目根目录的 `.venv` 和 Ubuntu 内的 `/root/.venvs/ddz/bin/python`。若虚拟环境在其他路径，请先设置环境变量 `DDZ_PYTHON`，填 Ubuntu 内的路径（例如 `set DDZ_PYTHON=/home/<user>/venvs/ddz/bin/python`，只对当前命令行窗口有效）。
    - 若要使用 `advisor_cv.bat` 自动读牌，请在虚拟环境中安装视觉可选依赖：`pip install -e ".[vision]"`。
 
 ### 2. 编译 C++17 核心与搜索扩展
@@ -185,18 +185,18 @@ bash tools/best.sh --video "/path/to/replay.mp4"
 
 ## 自博弈训练（进阶）
 
-如需从零训练或微调模型，请根据本机 CPU 线程数与显卡显存修改 `configs/` 中的超参配置后运行：
+如需从零训练或微调模型，请根据本机 CPU 线程数与显卡显存修改 `configs/local_5080.yaml`（或复制一份）后运行。`--arch` 支持 `large_v1` 和 `small_v1`：
 
 ```bash
 # 经典底座自博弈训练（支持 --resume 断点续训）
 python -m ddz.cli.train \
-  --config configs/<your_config>.yaml \
+  --config configs/local_5080.yaml \
   --rule classic_rob_v1 \
-  --arch unified_v1 \
-  --run-dir runs/my_unified_run
+  --arch large_v1 \
+  --run-dir runs/my_run
 ```
 
-P6 统一网络的蒸馏冷启动与参考 KL 锚点强化学习流程见 [ddz/cli/distill_unified.py](ddz/cli/distill_unified.py) 与 [ddz/cli/train_unified.py](ddz/cli/train_unified.py)。
+P6 统一网络（`unified_v1`）不走上面的入口，它的蒸馏冷启动与参考 KL 锚点强化学习流程见 [ddz/cli/distill_unified.py](ddz/cli/distill_unified.py) 与 [ddz/cli/train_unified.py](ddz/cli/train_unified.py)。
 
 ---
 
