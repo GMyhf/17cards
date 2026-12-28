@@ -2,9 +2,14 @@
 # The advisor reads only verified snapshots. Training never changes the selected model.
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
-python_bin=${DDZ_PYTHON:-/root/.venvs/ddz/bin/python}
+# DDZ_PYTHON wins. Otherwise use the README's project .venv, then the original location.
+python_bin=${DDZ_PYTHON:-}
+if [[ -z "$python_bin" ]]; then
+    python_bin=/root/.venvs/ddz/bin/python
+    if [[ -x .venv/bin/python ]]; then python_bin=.venv/bin/python; fi
+fi
 if [[ ! -x "$python_bin" ]]; then
-    echo "找不到斗地主运行环境 $python_bin，请确认正在使用原来的 Ubuntu。" >&2
+    echo "找不到斗地主运行环境 $python_bin。请按 README 在项目根目录创建 .venv，或用 DDZ_PYTHON 指定 Python 路径。" >&2
     exit 1
 fi
 if [[ -n "${DDZ_CHECKPOINT:-}" && "$DDZ_CHECKPOINT" != recommended && ! -f "$DDZ_CHECKPOINT" ]]; then
