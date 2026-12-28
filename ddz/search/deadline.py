@@ -184,6 +184,7 @@ class SearchDecision:
     style_report: StyleReport | None = None
     defense_report: DefenseReport | None = None
     payoff_report: PayoffReport | None = None
+    certificate_changed: bool = False
 
 
 def _rollout_budget(view: PolicyView, legal_count: int, p: SearchProfile) -> tuple[str, int, int]:
@@ -314,6 +315,7 @@ class SearchPolicy:
         continuation_policy: PolicyOnly | None = None,
         device: torch.device | str = "auto",
         finish_guard: bool = False,
+        closing_mode: str = "off",
     ) -> None:
         if device == "auto":
             self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -328,6 +330,10 @@ class SearchPolicy:
         self.payoff = (loader(_CONFIG_DIR.parent / profile.payoff_model, policy).to(self.device)
                        if profile.payoff_model else None)
         self.finish_guard = finish_guard
+        if closing_mode != "off" and (closing_mode != "forced_v1" or finish_guard
+                                      or policy.cfg.arch_profile != "unified_v1"):
+            raise ValueError("Incompatible closing mode")
+        self.closing_mode = closing_mode
         # The pure-policy advisor uses the same FP32 scores and decision
         # thresholds as the promotion arena, including on BF16-capable GPUs.
         self.use_bf16 = (profile.max_worlds > 0 and self.device.type == "cuda"
@@ -648,6 +654,14 @@ class SearchPolicy:
 
         order = sorted(range(len(legal)), key=lambda i: (-float(logits_np[i]), legal[i].key))
         a0 = legal[order[0]]
+        if self.closing_mode != "off" and view.phase == Phase.PLAY:
+            from ddz.nn.certified import certified_root
+            chosen = certified_root(view, legal, logits_np, mode=self.closing_mode)
+            if chosen is not None:
+                return SearchDecision(legal[chosen], "certified_close", False, 0, 0, 0,
+                                      (_ddz_search_cpp.steady_clock_ns()-t0_ns)/1e6, (),
+                                      beta_15x3=beta_np, tau_b=p.tau_b,
+                                      certificate_changed=chosen != order[0])
 
         # Auction / Double OR pure-policy profile -> return root policy top-1 immediately
         if (view.phase != Phase.PLAY or p.profile_id == "none" or p.max_worlds <= 0

@@ -106,7 +106,7 @@ def actor_inputs(policy, b: dict, device):
 
 
 @torch.inference_mode()
-def greedy(policy, b: dict, device, bf16: bool, shared_bid: bool):
+def greedy(policy, b: dict, device, bf16: bool, shared_bid: bool, *, closing_stats=None):
     # Only the actor fields from EnvPool are passed to the policy.
     if hasattr(policy, "choose"):
         return policy.choose(b)
@@ -123,13 +123,27 @@ def greedy(policy, b: dict, device, bf16: bool, shared_bid: bool):
     candidates = np.where(scores == np.repeat(maxima, np.diff(b["offsets"])),
                           np.arange(len(scores)), len(scores))
     picks = np.minimum.reduceat(candidates, starts) - starts
+    if closing_stats is not None:
+        from ddz.nn.certified import RULE, certificate_mask, choose_certified
+        mask = certificate_mask(b["cards"], b["public"], b["legal_rec"], b["offsets"],
+                                rule_id=RULE, mode="forced_v1")
+        selected, solved = choose_certified(scores, b["offsets"], mask)
+        play = (b["public"][:, 3] == 1) & (np.diff(b["offsets"]) > 1)
+        if ((selected != picks) & ~solved).any():
+            raise RuntimeError("Uncertified action changed")
+        for role, counts in enumerate(closing_stats):
+            rows = play & (b["public"][:, 15+role] == 1)
+            counts["decisions"] += int(rows.sum())
+            counts["certified"] += int((solved & rows).sum())
+            counts["changed"] += int(((selected != picks) & rows).sum())
+        picks = selected
     if shared_bid:
         rows = b["public"][:, 3] == 0
         picks[rows] = fixed_bid(b)[rows]
     return picks.astype(np.int32)
 
 
-def _choose(policies, b, mode, device, bf16):
+def _choose(policies, b, mode, device, bf16, closing_stats=None):
     pid = b["policy_id"]
     if mode == "bid" and pid == 1:
         # Vary only the stage controller. All three seats play cards with A.
@@ -139,10 +153,12 @@ def _choose(policies, b, mode, device, bf16):
         if not external and bid.any():
             picks[bid] = greedy(policies[1], b, device, bf16, False)[bid]
         return picks
+    if pid == 0 and closing_stats is not None:
+        return greedy(policies[0], b, device, bf16, mode == "shared", closing_stats=closing_stats)
     return greedy(policies[pid], b, device, bf16, mode == "shared")
 
 
-def play_batch(pool, policies, seeds, mode, device, bf16, *, finish_guard=False):
+def play_batch(pool, policies, seeds, mode, device, bf16, *, finish_guard=False, closing_stats=None):
     specs, tags = [], []
     for seed in seeds:
         for seat, pid, seats in lineups(seed, mode):
@@ -156,7 +172,7 @@ def play_batch(pool, policies, seeds, mode, device, bf16, *, finish_guard=False)
             raise RuntimeError("Incomplete arena batch")
         parts = []
         for b in batches:
-            local = _choose(policies, b, mode, device, bf16)
+            local = _choose(policies, b, mode, device, bf16, closing_stats)
             if finish_guard and (b["policy_id"] == 0 or mode == "bid"):
                 guard_picks(b, local)
             parts.append(local)

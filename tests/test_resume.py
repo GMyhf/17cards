@@ -19,6 +19,93 @@ from ddz.train.learner import Learner, LearnerConfig, balanced_minibatches
 RULE = "classic_rob_v1"
 
 
+def test_committed_log_truncates_only_uncommitted_suffix(tmp_path):
+    from ddz.cli.train_unified import restore_log
+    log = tmp_path/'metrics.jsonl'
+    row = b'{"generation":1,"seconds":7.5,"total_rows":120}\n'
+    args = (len(row), sha256(row).hexdigest(), 1, 7.5, 120)
+    log.write_bytes(row+b'{"generation":2')
+    with pytest.raises(ValueError, match="tail"):
+        restore_log(log, *args, truncate=False)
+    assert restore_log(log, *args, truncate=True) == [json.loads(row)]
+    assert log.read_bytes() == row
+    log.write_bytes(row[:-1])
+    with pytest.raises(ValueError, match="Incomplete"):
+        restore_log(log, *args, truncate=True)
+
+
+def test_a8_resume_requires_committed_weights_and_matching_six_hour_gate(tmp_path):
+    from ddz.cli.train_unified import check_release, committed
+    from ddz.eval.assets import digest
+
+    run = tmp_path / "rl"
+    milestone = run / "h6"
+    milestone.mkdir(parents=True)
+    paired = tmp_path / "h6" / "paired-shared.json"
+    paired.parent.mkdir()
+    paired.write_text("paired")
+    (run / "plan.json").write_text("plan")
+    (milestone / "audit.json").write_text("audit")
+    commit = dict(snapshot="h6", plan=digest(run / "plan.json"))
+    for name in ("policy.pt", "resume.pt"):
+        (milestone / name).write_text(name)
+        commit[name] = digest(milestone / name)
+    for path in (milestone / "commit.json", run / "latest.json"):
+        path.write_text(json.dumps(commit))
+    assert committed(run) == (milestone, commit)
+    gate = {"pass": True, "checks": {"play_kl": True}, "commit": digest(milestone / "commit.json"),
+            "audit": digest(milestone / "audit.json"), "paired": digest(paired)}
+    (milestone / "gate.json").write_text(json.dumps(gate))
+    check_release(run)
+    for bad in ({"pass": False}, {"checks": {"play_kl": False}},
+                {"audit": "wrong"}, {"paired": "wrong"}, {"commit": "wrong"}):
+        (milestone / "gate.json").write_text(json.dumps(gate | bad))
+        with pytest.raises(ValueError, match="gate"):
+            check_release(run)
+    (milestone / "resume.pt").write_text("truncated")
+    with pytest.raises(ValueError, match="Damaged"):
+        committed(run)
+
+
+def test_a8_restore_reproduces_next_minibatch_and_deal(tmp_path):
+    from ddz.cli.train_unified import MixedCollector, check_restored, continuation_rate, schedule
+    from ddz.train.checkpoint import save_policy_only
+    from ddz.train.curriculum import TrainingPlan
+    from ddz.train.distill import extend_inputs
+    from dataclasses import asdict
+
+    def build():
+        model = extend_inputs(Model(load_arch_config('unified_v1_small')))
+        obj = Learner(model, LearnerConfig(ppo_epochs=1, partner_loss_coef=.02), 'cpu')
+        obj.configure_plan(TrainingPlan(0, 1.6e-5, 7e-6, 6400, .015, 6., mask_value=True))
+        return obj, MixedCollector(2, 9, False, device=torch.device('cpu'))
+
+    def step(obj, sampler, gen, seconds):
+        _, plan = schedule(gen, 18, paired=True, after=7471)
+        current = obj.publish()
+        batch, _ = sampler.games(current, current, plan, balanced=True)
+        result = obj.update(batch, generation=gen, learning_rate=continuation_rate(seconds))
+        return plan[0].seed, batch.picks.tolist(), result.minibatch_kl, obj.optimizer.param_groups[0]['lr']
+
+    obj, sampler = build()
+    step(obj, sampler, 7472, 7199.)
+    path, export = tmp_path/'resume.pt', tmp_path/'policy.pt'
+    save_checkpoint(path, obj, RULE, 7472, 7472*18+1, 400, 7472*18, 18,
+                    extra=dict(sample_rng=sampler.sample_gen.get_state(), elapsed=7201.))
+    save_policy_only(export, obj.publish(), RULE, 7472, 400)
+    expected = step(obj, sampler, 7473, 7201.)
+    restored, other = build()
+    state = load_checkpoint(path, restored, rule_id=RULE)
+    other.sample_gen.set_state(state['extra']['sample_rng'])
+    check_restored(restored, state, dict(plan=asdict(obj.plan), tables=18), export)
+    assert step(restored, other, state['generation']+1, state['extra']['elapsed']) == expected
+    assert all(torch.equal(a, b) for a, b in zip(obj.model.parameters(), restored.model.parameters(), strict=True))
+    del state['model'][next(k for k in state['model'] if k.startswith('partner_head.'))]
+    torch.save(state, path)
+    with pytest.raises(RuntimeError, match='Missing key'):
+        load_checkpoint(path, restored, rule_id=RULE)
+
+
 def runtime():
     cfg = LearnerConfig(ppo_epochs=1, minibatch_states=128, microbatch_max_states=53, kl_stop=1.0)
     learner = Learner(Model(load_arch_config("small_v1")), cfg, "cpu")

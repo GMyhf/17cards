@@ -6,6 +6,9 @@ import pytest
 import torch
 
 from ddz.cli.bench_latency import public_positions
+from ddz.cli.train_unified import PAIR_OFFSET, check_deals, continuation_rate, read_parent
+from ddz.train.league import deal_seed
+from ddz.train.seed_registry import reserve_range, validate_disjoint
 from ddz.cli.train_unified import (MixedCollector, ROTATION, PAIR_ROTATION, collect_stats,
                                    actor_rate, cosine_rate, drift, extension_source,
                                    initialize, schedule, shared_slots)
@@ -170,6 +173,50 @@ def test_balanced_rotation_and_warmup():
     assert actor_rate(2000, 3600., 180., 2.5e-5, 1.e-5) == pytest.approx(1.e-5)
 
 
+def test_p65_rotation_rate_and_deals(tmp_path):
+    expected = ('perfectdou', 'p5-3', 'douzero-adp', 'douzero-wp', 'perfectdou', 'p5-157241',
+                'p5-3', 'douzero-adp', 'perfectdou', 'douzero-wp', 'p5-3', 'p5-139533')
+    for i, opp in enumerate(expected*2):
+        name, plan = schedule(7472+i, 1152, paired=True, after=7471)
+        assert name == opp
+        assert plan[0].episode_id == 8606593 + 1152*i
+        assert plan[0].seed == deal_seed(4242, PAIR_OFFSET + 8606592 + 1152*i)
+        n = torch.tensor([sum(p.seat_policy) for p in plan])
+        assert n.bincount().tolist() == [384]*3
+        assert n[shared_slots(torch.arange(1152))].bincount().tolist() == [0, 192, 192]
+    assert [continuation_rate(t) for t in (0, 150, 300, 7350, 14400, 14401)] == pytest.approx(
+        [8e-6, 1.2e-5, 1.6e-5, 1.15e-5, 7e-6, 7e-6])
+    assert continuation_rate(7200) > continuation_rate(7201) > 8e-6
+    a = reserve_range('parent', PAIR_OFFSET, PAIR_OFFSET+8606592, 'p')
+    b = reserve_range('child', a['stop'], a['stop']+1152, 'c')
+    validate_disjoint(b, a)
+    with pytest.raises(ValueError):
+        validate_disjoint(a, dict(b, start=a['stop']-1))
+    (tmp_path/'plan.json').write_text('{}')
+    with pytest.raises(ValueError, match='endpoint digest'):
+        read_parent(tmp_path, {})
+
+
+@pytest.mark.skipif(not (assets.ROOT / 'DouZero').is_dir(), reason='optional pinned DouZero')
+def test_p65_holdout_is_replayable_and_has_zero_self_kl(tmp_path, monkeypatch):
+    from ddz.cli import audit_unified as audit
+    monkeypatch.setattr(audit, 'CHUNK', 24)
+    monkeypatch.setattr(audit, 'PER_OPPONENT', 24)
+    monkeypatch.setattr(audit, 'OPPONENTS', ('douzero-adp',))
+    monkeypatch.setattr(audit, 'START', (1 << 61) + (3 << 40) + 1000000)
+    folder = tmp_path/'audit'
+    candidate = extend_inputs(Model(load_arch_config('unified_v1_small'))).eval()
+    actor = candidate.export_policy().eval()
+    frozen = audit.freeze(folder, actor)
+    assert frozen['tables'] == 24
+    models = dict(cold=candidate, current=candidate)
+    a = audit.compare_snapshots(folder/'games.jsonl', actor, models)
+    assert a == audit.compare_snapshots(folder/'games.jsonl', actor, models)
+    for k in ('bid', 'play'):
+        assert a[k]['n'] > 0 and a[k]['cold_to_current'] == 0 and a[k]['cold_vs_current_flips'] == 0
+        assert a[k]['current_accuracy'] == 1
+
+
 def test_extension_keeps_original_protocol_and_time_origin(tmp_path):
     for name in ('metrics.jsonl', 'policy.pt', 'resume.pt'):
         (tmp_path / name).write_bytes(name.encode())
@@ -224,6 +271,92 @@ def test_cold_reference_cache_and_kl_direction():
     assert cold_penalty(lp, lp, owner, play, torch.zeros(2), .04, .09)[0].item() == 0.
 
 
+def test_iterative_anchors_select_complete_csr_rows_and_isolate_gradients():
+    from ddz.train.learner import phase_reference
+    from ddz.obs.csr import segment_owner
+    obs, legal, _ = mixed_batch()
+    learner = Learner(Model(load_arch_config('unified_v1_small')),
+                      LearnerConfig(microbatch_max_states=2, microbatch_max_actions=4), 'cpu')
+    h8 = learner.publish().eval().requires_grad_(False)
+    cold = Model(h8.cfg).export_policy().eval().requires_grad_(False)
+    off = legal.offsets
+    inputs = (obs, legal.rec, off, off.numpy(), obs.mask.sum(1).numpy())
+    a, b = [learner.reference_log_probs(m, *inputs) for m in (h8, cold)]
+    play = obs.public[:, 3].bool()
+    owner = segment_owner(off)
+    ref = phase_reference(play, off, a, b)
+    assert not ref.requires_grad and not torch.equal(a, b)
+    for i, (lo, hi) in enumerate(zip(off[:-1], off[1:])):
+        assert torch.equal(ref[lo:hi], (a if play[i] else b)[lo:hi])
+        torch.testing.assert_close(ref[lo:hi].exp().sum(), torch.tensor(1.))
+    order = torch.arange(len(play)-1, -1, -1)
+    idx, new_off, _ = _csr_indices(off.long(), order, len(a))
+    assert torch.equal(ref[idx], phase_reference(play[order], new_off, a[idx], b[idx]))
+    with pytest.raises(ValueError):
+        phase_reference(play, off, a, b[:-1])
+    with pytest.raises(ValueError, match='frozen'):
+        learner.reference_log_probs(cold.train(), *inputs)
+    lp = a.clone().requires_grad_()
+    ref.requires_grad_()
+    b.requires_grad_()
+    loss, stats = cold_penalty(lp, ref, owner, play, torch.zeros(len(play)), .025, .09, monitor_cold=b)
+    assert stats[2, 0] == 0 and stats[3, 0] > 0 and stats[2, 1] == stats[3, 1]
+    loss.backward()
+    assert lp.grad is not None and ref.grad is None and b.grad is None and not stats.requires_grad
+
+
+def test_iterative_boundaries_rotation_and_stop():
+    from ddz.cli.train_unified import rolling_stop, regression_alerts
+    assert [continuation_rate(t, iterative=True) for t in (0, 150, 300, 7350, 14400, 14401)] == pytest.approx(
+        [7e-6, 1e-5, 1.3e-5, 9e-6, 5e-6, 5e-6])
+    opp, plan = schedule(13865, 1152, paired=True, after=7471)
+    assert opp == 'douzero-wp' and plan[0].episode_id == 15971329
+    assert plan[0].seed == deal_seed(4242, PAIR_OFFSET+15971328)
+    rows = [dict(rows=100, updated=196, kl_stop=i < 18) for i in range(600)]
+    assert not rolling_stop(rows)
+    rows[-1]['kl_stop'] = True
+    assert rolling_stop(rows)
+    rows[-1].update(kl_stop=False, updated=195)
+    assert rolling_stop(rows)
+    metrics = {k: dict(mean=0., ci95=[-.1, .1]) for k in
+               ('equal', 'pd', 'pd_pair', 'pd_win', 'pd_solo', 'wp_solo')}
+    metrics['pd_pair']['mean'] = -.041
+    assert regression_alerts(metrics) == (['pd_pair'], False)
+    metrics['pd_pair']['ci95'][1] = -.001
+    assert regression_alerts(metrics)[1]
+    metrics['pd_pair']['ci95'][1] = .1
+    metrics['pd_solo']['mean'] = -.10
+    assert regression_alerts(metrics)[1]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or not Path('runs/p6-5/a8/rl/h8/resume.pt').exists()
+                    or not (assets.ROOT / 'DouZero').is_dir(), reason='Requires P6-5 weights and CUDA')
+def test_iterative_full_cuda_generation():
+    from ddz.train.checkpoint import load_checkpoint
+    from ddz.cli.train_unified import check_restored, RULE
+    root = Path('runs/p6-5/a8/rl')
+    plan = json.loads((root/'plan.json').read_text())
+    model, cold, _ = initialize(Path(plan['sources']['start']['path']).parent)
+    dev = torch.device('cuda')
+    torch.cuda.reset_peak_memory_stats()
+    h8, _ = load_policy(root/'h8/policy.pt', dev)
+    h8.eval().requires_grad_(False)
+    cold.to(dev).eval().requires_grad_(False)
+    learner = Learner(model, LearnerConfig(**plan['cfg']), dev)
+    state = load_checkpoint(root/'h8/resume.pt', learner, rule_id=RULE)
+    check_restored(learner, state, plan, root/'h8/policy.pt')
+    learner.cfg.beta_play = .025
+    collector = MixedCollector(8, 144, False, device=dev)
+    _, deals = schedule(13865, 1152, paired=True, smoke=True)
+    batch, _ = collector.games(learner.publish(), DouZero('douzero-wp', dev), deals, balanced=True)
+    stats = learner.update(batch, generation=13865, learning_rate=7e-6, reference=cold, play_reference=h8)
+    r = stats.reference_stats
+    print('dual reference', r, 'peak GiB', torch.cuda.max_memory_reserved()/2**30)
+    assert 0 <= r['kl_ref_play'] < r['kl_cold_play'] and r['kl_ref_bid'] == pytest.approx(r['kl_cold_bid'])
+    assert all(p.grad is None for m in (h8, cold) for p in m.parameters())
+    assert torch.cuda.max_memory_reserved() <= 12*2**30
+
+
 @pytest.mark.skipif(not (assets.ROOT / 'DouZero').is_dir(), reason='optional pinned DouZero')
 def test_paired_ppo_updates_partner_head_and_all_actor_modules():
     dev = torch.device('cpu')
@@ -238,6 +371,9 @@ def test_paired_ppo_updates_partner_head_and_all_actor_modules():
     ref = learner.publish().eval().requires_grad_(False)
     batch, stats = sampler.games(ref, DouZero(name, dev), plan, balanced=True)
     episodes = sampler.pool.episode_results()
+    check_deals(sampler.pool.episode_results(include_actions=False), plan)
+    with pytest.raises(RuntimeError):
+        check_deals(episodes[:-1], plan)
     exposure = collect_stats(episodes, True, paired=True)
     assert exposure['frozen_seats'] == 36
     assert exposure['solo'] == exposure['shared'] == exposure['two'] == 12

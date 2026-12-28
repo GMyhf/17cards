@@ -144,14 +144,27 @@ def _csr_indices(offsets_g, sub_idx_g, total_a):
     return flat_idx, new_off_i64.to(torch.int32), owner
 
 
-def cold_penalty(lp, ref_lp, owner, play, entropy, beta_play, beta_bid):
-    """Mean over states of phase-weighted KL(current || cold), in nats."""
+@torch.no_grad()
+def phase_reference(play, offsets, play_lp, cold_lp):
+    """Select whole distributions before the minibatch permutation."""
+    if len(offsets) != len(play) + 1 or cold_lp.shape != play_lp.shape or cold_lp.ndim != 1:
+        raise ValueError("Misaligned reference actions")
+    owner = segment_owner(offsets, total_actions=len(cold_lp))
+    return torch.where(play[owner], play_lp, cold_lp)
+
+
+def cold_penalty(lp, ref_lp, owner, play, entropy, beta_play, beta_bid, *, monitor_cold=None):
+    """Mean over states of phase-weighted KL(current || selected reference), in nats."""
     divergence = lp.new_zeros(len(play)).scatter_add_(
         0, owner, lp.exp() * (lp - ref_lp.detach()))
     loss = (torch.where(play, beta_play, beta_bid) * divergence).mean()
     with torch.no_grad():
         mask = torch.stack((play, ~play)).float()
-        totals = torch.stack((mask.sum(1), mask @ entropy, mask @ divergence))
+        stats = [mask.sum(1), mask @ entropy, mask @ divergence]
+        if monitor_cold is not None:
+            cold = lp.new_zeros(len(play)).scatter_add_(0, owner, lp.exp() * (lp - monitor_cold))
+            stats.append(mask @ cold)
+        totals = torch.stack(stats)
     return loss, totals
 
 
@@ -284,7 +297,8 @@ class Learner:
         teacher_picks: torch.Tensor | None,
         teacher_weights: torch.Tensor | None,
         partner: torch.Tensor | None = None,
-        cold_lp: torch.Tensor | None = None,
+        anchor_lp: torch.Tensor | None = None,
+        monitor_cold: torch.Tensor | None = None,
     ) -> Tuple[
         torch.Tensor,
         torch.Tensor,
@@ -336,9 +350,10 @@ class Learner:
             loss = loss + self.cfg.partner_loss_coef * self.model.partner_head.loss(h.float(), partner)
         l_anchor = loss.new_zeros(())
         phase_stats = None
-        if cold_lp is not None:
-            l_anchor, phase_stats = cold_penalty(log_probs, cold_lp, owner, pub[:, 3].bool(),
-                                                 entropies, self.cfg.beta_play, self.cfg.beta_bid)
+        if anchor_lp is not None:
+            l_anchor, phase_stats = cold_penalty(log_probs, anchor_lp, owner, pub[:, 3].bool(),
+                                                 entropies, self.cfg.beta_play, self.cfg.beta_bid,
+                                                 monitor_cold=monitor_cold)
             loss = loss + l_anchor
         if self.landlord_reference is not None:
             ref_lp = segment_log_softmax(ref_logits.float(), off, owner=owner)
@@ -465,7 +480,7 @@ class Learner:
         return old_v_g.cpu()
 
     def update(self, batch: TrainBatch, *, generation: int | None = None, teacher=None,
-               learning_rate: float | None = None, reference=None) -> TrainStats:
+               learning_rate: float | None = None, reference=None, play_reference=None) -> TrainStats:
         if batch.num_liveness_faults:
             raise ValueError("Cannot update a batch containing liveness faults")
         N = batch.num_rows
@@ -530,13 +545,20 @@ class Learner:
         old_v_g = self._compute_old_v_gpu(cards_g, pub_g, hist_g, mask_g, priv_g, row_hist_len_np)
         if bool(self.cfg.beta_play or self.cfg.beta_bid) != (reference is not None):
             raise ValueError('Reference policy and KL coefficients must be supplied together')
-        cold_lp = None
+        if play_reference is not None and (reference is None or not self.cfg.beta_play):
+            raise ValueError('A PLAY reference requires the cold policy and a PLAY coefficient')
+        anchor_lp = monitor_cold = None
         if reference is not None:
             if self.landlord_reference is not None:
                 raise ValueError('Incompatible reference policies')
-            cold_lp = self.reference_log_probs(reference, ActorBatch(cards_g, pub_g, hist_g, mask_g),
-                                               rec_g, offsets_g, offsets_np, row_hist_len_np)
-            phase_totals = torch.zeros(3, 2, device=dev)
+            inputs = (ActorBatch(cards_g, pub_g, hist_g, mask_g), rec_g, offsets_g,
+                      offsets_np, row_hist_len_np)
+            anchor_lp = self.reference_log_probs(reference, *inputs)
+            if play_reference is not None:
+                monitor_cold = anchor_lp
+                anchor_lp = phase_reference(pub_g[:, 3].bool(), offsets_g,
+                                            self.reference_log_probs(play_reference, *inputs), monitor_cold)
+            phase_totals = torch.zeros(3 if monitor_cold is None else 4, 2, device=dev)
         t1 = time.perf_counter()
         old_v_s = t1 - t0
 
@@ -669,7 +691,8 @@ class Learner:
                         teacher_picks[sub_idx_g] if labels else None,
                         teacher_weights[sub_idx_g] if labels else None,
                         partner[sub_idx_g] if partner is not None else None,
-                        cold_lp[action_idx] if cold_lp is not None else None,
+                        anchor_lp[action_idx] if anchor_lp is not None else None,
+                        monitor_cold[action_idx] if monitor_cold is not None else None,
                     )
                     if phase is not None:
                         mb_phases += phase
@@ -749,10 +772,14 @@ class Learner:
         inv = 1.0 / max(1, updated_rows)
         diagnostics = None
         if reference is not None:
-            counts, entropies, penalties = phase_totals.tolist()
+            counts, entropies, penalties, *global_kl = phase_totals.tolist()
+            cold = global_kl[0] if global_kl else penalties
             diagnostics = {f'{key}_{phase}': values[i] / max(1, counts[i])
                            for i, phase in enumerate(('play', 'bid'))
-                           for key, values in (('entropy', entropies), ('kl_cold', penalties))}
+                           for key, values in (('entropy', entropies), ('kl_cold', cold))}
+            if global_kl:
+                diagnostics.update(kl_ref_play=penalties[0] / max(1, counts[0]),
+                                   kl_ref_bid=penalties[1] / max(1, counts[1]))
         return TrainStats(
             reference_stats=diagnostics,
             loss_total=stats_vals[0] * inv,

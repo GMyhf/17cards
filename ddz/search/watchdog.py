@@ -16,10 +16,11 @@ from ddz.search.deadline import SearchDecision, SearchPolicy
 clock = _ddz_search_cpp.steady_clock_ns
 
 
-def _worker(policy, profile, device, finish_guard, requests, sender):
+def _worker(policy, profile, device, finish_guard, requests, sender, closing_mode):
     try:
         torch.set_num_threads(1)
-        search = SearchPolicy(policy, profile, device=device, finish_guard=finish_guard)
+        search = SearchPolicy(policy, profile, device=device, finish_guard=finish_guard,
+                              closing_mode=closing_mode)
         search.warmup()
         sender.send((0, 'ready', None))
         while True:
@@ -56,18 +57,21 @@ def _receive(pipe, inbox):
 class TimedSearch:
     """Persistent spawned policy worker, one synchronous request at a time."""
 
-    def __init__(self, policy, profile, device='auto', finish_guard=False):
+    closing_mode = 'off'
+
+    def __init__(self, policy, profile, device='auto', finish_guard=False, *, closing_mode='off'):
         if next(policy.parameters()).device.type != 'cpu':
             raise ValueError('Pass CPU weights to the search worker')
         ctx = mp.get_context('spawn')
         self.profile = profile
+        self.closing_mode = closing_mode
         self.requests = ctx.Queue(maxsize=1)
         self.inbox = Queue()
         self.sequence = 0
         self.error = None
         reader, writer = ctx.Pipe(duplex=False)
         self.process = ctx.Process(target=_worker, daemon=True, args=(
-            policy, profile, device, finish_guard, self.requests, writer))
+            policy, profile, device, finish_guard, self.requests, writer, closing_mode))
         self.process.start()
         writer.close()
         Thread(target=_receive, args=(reader, self.inbox), daemon=True).start()
@@ -113,6 +117,16 @@ class TimedSearch:
         current = SearchDecision(fallback, 'fallback_env', False, 0, 0, 0, 0., ())
         if len(legal) == 1:
             return replace(current, mode='unique', elapsed_ms=(clock()-start)/1e6)
+        if self.closing_mode != 'off':
+            # No worker logits yet. Prefer the supplied fallback within the
+            # certificate, then canonical order. Still report a timeout as such.
+            from ddz.nn.certified import certified_root
+            tie = np.zeros(len(legal), np.float32)
+            tie[legal.index(fallback)] = 1
+            pick = certified_root(view, legal, tie, mode=self.closing_mode)
+            if pick is not None:
+                fallback = legal[pick]
+                current = replace(current, action=fallback)
         if self.error or self.process is None or clock() >= stop:
             return replace(current, elapsed_ms=(clock()-start)/1e6)
         self.sequence += 1

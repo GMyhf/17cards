@@ -198,6 +198,7 @@ def _print_advice(
     mode_cn = {
         "unique": "唯一合法招",
         "maximal_finish": "公开信息已确认，本手出完可得最高分",
+        "certified_close": "当前出牌已通过公开信息收尾证明",
         "bid_policy": "神经网络叫抢决策",
         "policy_only": "纯策略直出",
         "landlord_paths": "地主多路径推演",

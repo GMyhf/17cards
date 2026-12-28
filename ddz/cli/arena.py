@@ -154,6 +154,16 @@ def _run(args, stack):
                           ("cuda" if torch.cuda.is_available() else "cpu"))
     bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported() and not args.fp32
     a, meta_a = arena.load_policy(args.a, device)
+    closing_mode = getattr(args, 'closing_mode', 'off')
+    closing_stats = None
+    if closing_mode != 'off':
+        from ddz.nn import certified
+        if (closing_mode != 'forced_v1' or args.mode not in ('shared', 'free') or args.finish_guard
+                or bf16 or meta_a['schema'] != 'ddz_policy_v1.2' or meta_a['trained_rule'] != certified.RULE
+                or a.cfg.arch_profile != 'unified_v1'):
+            raise ValueError('forced_v1 requires a bare FP32 unified_v1 classic play policy')
+        closing_stats = [dict(decisions=0, certified=0, changed=0) for _ in range(3)]
+    meta_a["closing_mode"] = closing_mode
     if args.finish_guard:
         meta_a["finish_guard_sha256"] = digest(Path(finish.__file__))
     if args.opponent:
@@ -189,7 +199,10 @@ def _run(args, stack):
                 bid_controller=("none" if args.mode == "fixed" else
                                 "both fixed H>=4/6/7" if args.mode == "shared" else
                                 "A native, B fixed H>=4/6/7" if args.opponent else "per-seat"))
-    if getattr(a, "landlord_chain", 0) or getattr(b, "landlord_chain", 0):
+    if closing_stats is not None:
+        meta["closing_adapter_sha256"] = digest(Path(certified.__file__))
+        meta["closing_stats"] = dict(zip(("landlord", "down", "up"), closing_stats))
+    if closing_stats is not None or getattr(a, "landlord_chain", 0) or getattr(b, "landlord_chain", 0):
         # Closing runs inside the policy even when the rollout search is off.
         from ddz import _ddz_search_cpp
         meta["closing_sha256"] = digest(Path(_ddz_search_cpp.__file__))
@@ -210,11 +223,11 @@ def _run(args, stack):
             for i in range(0, args.num_seeds, args.batch_seeds):
                 seeds = seed_list[i:i + args.batch_seeds]
                 results = arena.play_batch(pool, (a, b), seeds, args.mode, device, bf16,
-                                           finish_guard=args.finish_guard)
+                                           finish_guard=args.finish_guard, closing_stats=closing_stats)
                 for j, seed in enumerate(seeds):
                     rows = results[j * per_seed:(j+1) * per_seed]
                     diff = report.add(rows)
-                    same_controller = not args.finish_guard or args.mode == "bid"
+                    same_controller = closing_stats is None and (not args.finish_guard or args.mode == "bid")
                     if same_controller and meta_a["sha256"] == meta_b["sha256"] and diff != 0:
                         raise RuntimeError(f"Identical policy control failed at seed {seed}")
                     f.write(json.dumps(dict(diff=diff, tables=rows), separators=(",", ":")) + "\n")
@@ -255,6 +268,7 @@ def main(argv=None):
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     parser.add_argument("--fp32", action="store_true")
+    parser.add_argument("--closing-mode", choices=("off", "forced_v1"), default="off")
     parser.add_argument("--finish-guard", action="store_true",
                         help="Only for A's play policy: take provably maximal immediate wins")
     parser.add_argument("--verify", type=Path, help="Replay all matches and recompute a saved report")
