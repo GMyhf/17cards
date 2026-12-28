@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 from pathlib import Path
 import re
 import sys
@@ -403,7 +404,15 @@ def run_advisor(args: argparse.Namespace) -> None:
     def analyze(view, legal):
         result = search_pol.analyze(view, legal, rng=rng)
         if isolated and search_pol.error:
-            print(f"  [搜索进程异常，已回退。按 r 重载] {search_pol.error}")
+            print(f"  [搜索进程异常，已改用 CPU 纯策略。按 r 重载] {search_pol.error}")
+        if isolated and result.mode == "fallback_env":
+            # The worker returned nothing, so this is merely the first legal
+            # action. The parent keeps CPU weights. Ask them instead.
+            plain = SearchPolicy(policy, load_search_profile("none"), device="cpu",
+                                 finish_guard=args.finish_guard,
+                                 closing_mode=search_pol.closing_mode).analyze(view, legal, rng=rng)
+            mode = "fallback_policy" if plain.mode in ("policy_only", "bid_policy") else plain.mode
+            result = replace(plain, mode=mode, elapsed_ms=result.elapsed_ms + plain.elapsed_ms)
         return result
 
     if getattr(args, "screen", False) or getattr(args, "video", None):

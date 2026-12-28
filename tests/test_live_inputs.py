@@ -4,7 +4,7 @@ import torch
 from ddz.cli import advisor
 from ddz.env.public_tracker import PublicTableTracker
 from ddz.env.rules import parse_cards_text as hand
-from ddz.env.types import Action, ActionKind
+from ddz.env.types import Action, ActionKind, Phase
 from ddz.nn.model import Model, load_arch_config
 from ddz.train.checkpoint import save_policy_only
 
@@ -112,3 +112,29 @@ def test_recommended_closing_in_both_engines_and_gpu_fallback(monkeypatch, capsy
         assert 'cpu' in out and '纯策略 FP32' in out and 'closing_mode=forced_v1' in out
         assert '降级' in err and ('worker failed' if available else 'CUDA 不可用') in err
     assert started == [(policy, 'adaptive3', 'cuda', 'forced_v1')]
+
+
+def test_dead_search_worker_falls_back_to_cpu_policy(monkeypatch, capsys):
+    """The first legal action is 不叫 / 不加倍 / the lowest single, never a recommendation."""
+    policy = Model(load_arch_config('small_v1')).export_policy()
+    monkeypatch.setattr(advisor, 'load_policy_from_path', lambda *args: (policy, 'test'))
+
+    class Dead(advisor.TimedSearch):
+        def __init__(self, actor, profile, *args, closing_mode='off', **kwargs):
+            self.profile, self.closing_mode = profile, closing_mode
+            self.error, self.process = 'Search process disconnected', None
+
+    shown = []
+    monkeypatch.setattr(advisor, 'TimedSearch', Dead)
+    monkeypatch.setattr(advisor, '_print_advice',
+                        lambda tracker, view, dec, **kwargs: shown.append((view, tracker.legal_for_me(), dec)))
+    answers = iter(['XD2222AAAKKQQJJ34', '0', '1', '0', '0', '345', '000', 'exit'])
+    monkeypatch.setattr('builtins.input', lambda _: next(answers))
+    advisor.main(['--search-profile', 'adaptive3', '--device', 'cpu'])
+    assert '已改用 CPU 纯策略' in capsys.readouterr().out
+    assert [view.phase for view, _, _ in shown] == [Phase.CALL, Phase.DOUBLE, Phase.PLAY]
+    plain = advisor.SearchPolicy(policy, advisor.load_search_profile('none'), device='cpu')
+    for view, legal, decision in shown:
+        expected = plain.analyze(view, legal)
+        assert decision.mode == 'fallback_policy' and decision.action == expected.action
+        assert decision.candidates == expected.candidates
