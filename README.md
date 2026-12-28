@@ -16,7 +16,7 @@
 - **零手工阈值确定性收尾（`forced_v1`）**：推理期叠加纯数学公开信息充分必胜证明（C++17 `closing.cc`），CPU 附加耗时约 0.2 ms，无任何人为启发式出牌阈值。
 - **高水平外部盲测表现**：在 **1,622,016 桌（16,384 副全新隔离盲牌）** 纯策略盲测中，**不开启 3 秒搜索**即在统一叫抢与自由叫抢两种协议下全面显著击败 **DouZero-ADP**、**DouZero-WP** 与 **PerfectDou-public**（Holm 单侧 $p = 0.0003$）。
 - **低延迟实时辅助**：CPU 纯策略单步推理仅约 **2.5 ms**；配合 CUDA 开启 `--gpu-search`（3 秒预算自适应蒙特卡洛搜索 `adaptive3` + 独立守护进程）时，典型响应约 **0.3 s**，零超时并支持自动降级回退。
-- **多形态交互**：支持 Linux / Windows（WSL2）终端快捷录牌，以及 Windows 下的游戏画面自动读牌（`advisor_cv.bat`）。
+- **多形态交互**：支持 Windows / Linux 原生终端快捷录牌，以及 Windows 下的游戏画面自动读牌（`advisor_cv.bat`，同时兼容 WSL2）。
 
 ---
 
@@ -37,10 +37,10 @@
 
 | 平台 | 支持情况 | 说明 |
 | :--- | :--- | :--- |
+| **Windows 10 / 11**（原生） | 原生完整支持 | 原生编译（MSVC）、CPU 纯策略 / CUDA `--gpu-search`、手动录牌（`advisor.bat`）、实时画面读牌（`advisor_cv.bat`）与自博弈训练；亦兼容 **WSL2 Ubuntu** |
 | **Linux**（推荐 Ubuntu 22.04 / 24.04+） | 原生完整支持 | 支持编译、纯策略/GPU 搜索军师、视频回放、评测与自博弈训练 |
-| **Windows 10 / 11**（经由 WSL2 Ubuntu） | 完整支持 | 通过 WSL2 运行引擎与模型，支持 `advisor.bat` 手动录牌及 `advisor_cv.bat` 实时窗口读牌 |
 
-- **软件依赖**：Python 3.11+、CMake ≥ 3.18、C++17 编译器（GCC / G++）、PyTorch 2.7+。
+- **软件依赖**：Python 3.11+、CMake ≥ 3.18、C++17 编译器（Windows 使用 MSVC / Visual Studio Build Tools，Linux 使用 GCC / Clang）、PyTorch 2.7+。
 - **硬件要求**：
   - **纯策略出牌建议**：仅需普通 x86_64 CPU 即可毫秒级运行，无需独立显卡；
   - **启用 `--gpu-search`（3 秒自适应搜索）或自博弈训练**：需要支持 CUDA 的 NVIDIA 显卡及对应驱动。
@@ -50,6 +50,31 @@
 ## 部署指南
 
 ### 1. 准备运行环境
+
+#### Windows 10 / 11（原生部署，推荐）
+
+1. 安装 **Python 3.11+**（推荐 Python 3.12）与 **Visual Studio Build Tools**（安装时勾选「使用 C++ 的桌面开发」，内置 MSVC 编译器与 CMake）。
+2. 打开 **x64 Native Tools Command Prompt for VS**（或已配置好 MSVC / CMake 的终端），克隆仓库并创建虚拟环境：
+   ```bat
+   git clone https://github.com/aimaqi/17cards.git
+   cd 17cards
+   python -m venv .venv
+   .venv\Scripts\activate
+
+   :: 安装 PyTorch（纯 CPU 推理可直接安装 CPU 版；需要 --gpu-search 或训练请按 PyTorch 官网安装 CUDA 版）
+   pip install --upgrade pip
+   pip install torch
+
+   :: 安装本项目依赖（含视觉读牌与测试工具）
+   pip install -e ".[dev,vision]"
+   ```
+3. 编译 C++17 核心与搜索扩展：
+   ```bat
+   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+   cmake --build build --config Release -j
+   ```
+   编译完成后，会在 `ddz\` 目录下生成 `_ddz_cpp*.pyd` 与 `_ddz_search_cpp*.pyd`。
+4. 后续直接运行 `advisor.bat` / `advisor_cv.bat` / `train.bat` 时，脚本会自动检测项目根目录的 `.venv\Scripts\python.exe` 并原生运行，**无需安装或启动 WSL2**。如虚拟环境在其他位置，可设置 `set DDZ_PYTHON=C:\path\to\python.exe`。
 
 #### Linux（Ubuntu / Debian）
 
@@ -68,32 +93,23 @@ source .venv/bin/activate
 pip install --upgrade pip
 pip install torch
 
-# 4. 安装本项目依赖（如需画面/视频识别可改用 ".[vision]"，需跑测试可加 dev）
+# 4. 安装本项目依赖（如需视频回放可加 vision，需跑测试可加 dev）
 pip install -e ".[dev]"
-```
 
-#### Windows 10 / 11（WSL2 Ubuntu）
-
-1. 在 PowerShell（管理员）中安装并初始化 WSL2 Ubuntu：
-   ```powershell
-   wsl --install -d Ubuntu
-   ```
-   *(若需要使用 `--gpu-search` 或训练，只需在 Windows 宿主机安装新版 NVIDIA 显卡驱动即可自动透传至 WSL2，无需在 Ubuntu 内单独安装显卡驱动。)*
-2. 打开 Ubuntu 终端，进入本项目目录（例如 `/mnt/c/path/to/17cards`），按上方 **Linux** 步骤完成虚拟环境创建、依赖安装与 C++ 编译。
-3. 如使用 Windows 一键脚本 `advisor.bat` / `advisor_cv.bat`：
-   - 脚本依次查找项目根目录的 `.venv` 和 Ubuntu 内的 `/root/.venvs/ddz/bin/python`。若虚拟环境在其他路径，请先设置环境变量 `DDZ_PYTHON`，填 Ubuntu 内的路径（例如 `set DDZ_PYTHON=/home/<user>/venvs/ddz/bin/python`，只对当前命令行窗口有效）。
-   - 若要使用 `advisor_cv.bat` 自动读牌，请在虚拟环境中安装视觉可选依赖：`pip install -e ".[vision]"`。
-
-### 2. 编译 C++17 核心与搜索扩展
-
-在项目根目录激活虚拟环境后执行：
-
-```bash
+# 5. 编译 C++17 核心与搜索扩展（在 ddz/ 生成 _ddz_cpp*.so 与 _ddz_search_cpp*.so）
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ```
 
-编译完成后，会在 `ddz/` 目录下生成 `_ddz_cpp*.so` 与 `_ddz_search_cpp*.so`。运行核心单元测试验证安装是否成功：
+#### Windows 10 / 11（WSL2 Ubuntu，可选兼容模式）
+
+若你更习惯 Linux 编译链或已在 WSL2 中配置了训练环境：
+1. 在 PowerShell（管理员）中执行 `wsl --install -d Ubuntu`，在 Ubuntu 内按上方 **Linux** 步骤部署并编译（CUDA 只需在 Windows 宿主机安装新版 NVIDIA 驱动即可透传至 WSL2）。
+2. 当项目根目录**不存在**原生 Windows `.venv\Scripts\python.exe` 时，`advisor.bat` / `advisor_cv.bat` 会自动回落到 WSL2 运行，依次查找项目 `.venv/bin/python` 和 `/root/.venvs/ddz/bin/python`；也可在命令行中设置 Linux 路径的 `set DDZ_PYTHON=/home/<user>/venvs/ddz/bin/python` 指定 WSL 内的解释器。
+
+### 2. 运行单元测试验证安装
+
+在项目根目录激活虚拟环境（Windows 或 Linux 相同）后执行：
 
 ```bash
 pytest tests/test_rules.py tests/test_unified.py tests/test_unified_closing.py
@@ -132,6 +148,11 @@ pytest tests/test_rules.py tests/test_unified.py tests/test_unified_closing.py
      ```
   3. 核对加载状态：
      ```bash
+     # Windows（原生或 WSL2 均可）
+     advisor.bat --check-model
+     advisor.bat --gpu-search --check-model
+
+     # Linux / WSL
      bash tools/best.sh --check-model
      bash tools/best.sh --gpu-search --check-model
      ```
@@ -161,12 +182,12 @@ pytest tests/test_rules.py tests/test_unified.py tests/test_unified_closing.py
 在 Windows 上运行 **`advisor_cv.bat`**（或 `advisor_cv.bat --gpu-search`），等待终端提示「画面识别已开启」后再开始发牌。保持 16:9 游戏窗口完整无遮挡可见，并将终端放在一旁即可。程序仅截取可见窗口做本地识别，不保存截图，也不代点游戏按钮，仅在轮到你操作时于终端输出参考建议。
 
 ```bash
-# Windows + WSL 实时取图（默认每秒采样 10 帧，连续两帧确认）
-bash tools/best.sh --screen
+# Windows 原生或 WSL2 实时取图（默认每秒采样 10 帧，连续两帧确认）
+advisor_cv.bat
 # 若无法自动定位窗口，可手动指定含标题栏的屏幕物理像素区域 (X,Y,W,H)
-bash tools/best.sh --screen --region 84,148,1440,810
-# 离线视频回放验证（Linux / WSL 均可用）
-bash tools/best.sh --video "/path/to/replay.mp4"
+advisor_cv.bat --region 84,148,1440,810
+# 离线视频回放验证（Windows / Linux / WSL 均可用）
+python -m ddz.cli.advisor --video "/path/to/replay.mp4"
 ```
 
 座位约定：你在下方（0），右侧为下家（1），左侧为上家（2）。实时模式下若识别漏帧或有误，可直接在终端输入指令纠偏：

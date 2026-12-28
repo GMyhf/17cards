@@ -192,3 +192,22 @@ def test_dec26_video_end_to_end():
         ((i+1) % 3, tuple(parse_cards_text("" if cards == "p" else cards)))
         for i, cards in enumerate(expected)
     ]
+
+
+def test_threaded_stdin_commands_nonblocking(monkeypatch):
+    import io
+    import time
+    from ddz.cli.vision import _StdinCommands
+
+    monkeypatch.setattr("sys.stdin", io.StringIO("pause\ngo\nexit\n"))
+    reader = _StdinCommands(True, force_thread=True)
+    got = []
+    deadline = time.monotonic() + 2.0
+    while len(got) < 3 and time.monotonic() < deadline:
+        line = reader.poll()
+        if line is not None:
+            got.append(line.strip())
+        else:
+            time.sleep(0.01)
+    assert got == ["pause", "go", "exit"]
+    assert reader.poll() is None

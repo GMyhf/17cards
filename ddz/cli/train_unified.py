@@ -473,7 +473,7 @@ def run(args, stack):
     torch.set_num_threads(1)
     torch.manual_seed(6201)
     torch.cuda.set_per_process_memory_fraction(min(.72, torch.cuda.get_per_process_memory_fraction()))
-    hw = yaml.safe_load(args.config.read_text())
+    hw = yaml.safe_load(args.config.read_text(encoding='utf-8'))
     rule = load_rule_spec(RULE)
     model, origin, identity = initialize(args.start)
     paired = hasattr(model, 'partner_head')

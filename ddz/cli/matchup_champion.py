@@ -27,7 +27,7 @@ def current(root):
     path = root/'champion.json'
     if not path.exists():
         return dict(profile='landlord4')
-    return json.loads(path.read_text())
+    return json.loads(path.read_text(encoding='utf-8'))
 
 
 def profile(root, entry):
@@ -54,18 +54,17 @@ def gate(stats, farmer_mismatches, faults):
 
 def commit(root, folder, report):
     chosen = report['candidate'] if report['promote'] else report['incumbent']
-    (folder/'summary.json').write_text(json.dumps(dict(report, selected=chosen), indent=2, allow_nan=False))
+    (folder/'summary.json').write_text(json.dumps(dict(report, selected=chosen), indent=2, allow_nan=False), encoding='utf-8')
     tmp = folder/'winner.tmp'
-    tmp.write_text(json.dumps(chosen, indent=2))
+    tmp.write_text(json.dumps(chosen, indent=2), encoding='utf-8')
     tmp.replace(root/'champion.json')
 
 
 def challenge(root, candidate, count, device):
-    import fcntl
+    from filelock import FileLock
     root.mkdir(parents=True, exist_ok=True)
     with ExitStack() as stack:
-        lock = stack.enter_context((root/'league.lock').open('a'))
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        stack.enter_context(FileLock(root/'league.lock', timeout=0))
         number = 1+max((int(f.name.split('-')[1]) for f in root.glob('round-[0-9]*')), default=0)
         folder = root/f'round-{number:04d}'
         # Disjoint from normal benchmark offsets, below the reserved blind range.

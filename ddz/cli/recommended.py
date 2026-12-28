@@ -62,7 +62,7 @@ def team_label(actor, label, generation, key):
 
 def _manifest():
     return dict(schema='ddz_advisor_v2', stage='P6-5 8h', policy_sha256=H8,
-                closing_mode='forced_v1', fallback=str(model_path(HOME, P53)))
+                closing_mode='forced_v1', fallback=model_path(HOME, P53).as_posix())
 
 
 def _load_h8(path, device):
@@ -109,14 +109,14 @@ def load_recommended(device, root=ROOT):
     # Only installations predating P5-3 may use the legacy release history.
     if not folder.exists():
         try:
-            old = json.loads((root/HOME/'active.json').read_text())
+            old = json.loads((root/HOME/'active.json').read_text(encoding='utf-8'))
         except (OSError, ValueError):
             old = None
         if (isinstance(old, dict) and old.get('schema') == FORMAT and old.get('base') == BASE_HASH
                 and isinstance(old.get('policies'), list) and P53 not in old['policies']):
             return _load_v1(device, root)
     try:
-        active = json.loads((folder/'active.json').read_text())
+        active = json.loads((folder/'active.json').read_text(encoding='utf-8'))
         if active != _manifest():
             raise ValueError('推荐清单与已验收版本不匹配')
         actor = _load_h8(model_path(folder, H8), device)
@@ -135,7 +135,7 @@ def _load_v1(device, root):
     errors = []
     candidates = []
     try:
-        active = json.loads((folder/'active.json').read_text())
+        active = json.loads((folder/'active.json').read_text(encoding='utf-8'))
         if active['schema'] != FORMAT or active['base'] != BASE_HASH:
             raise ValueError('Unknown release format')
         for i, key in enumerate(active['policies']):
@@ -203,7 +203,7 @@ def publish(policy, free, shared=None, *, root=ROOT, previous=None):
         active = folder/'active.json'
         history = []
         if active.exists():
-            old = json.loads(active.read_text())
+            old = json.loads(active.read_text(encoding='utf-8'))
             if old['schema'] != FORMAT or old['base'] != BASE_HASH:
                 raise ValueError('Unexpected previous recommendation')
             history = [k for k in old['policies'] if k != key][:2]

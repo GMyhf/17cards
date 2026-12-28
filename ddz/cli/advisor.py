@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import replace
+import os
 from pathlib import Path
 import re
 import sys
@@ -694,6 +695,11 @@ def run_advisor(args: argparse.Namespace) -> None:
 
 
 def main(argv: Sequence[str] | None = None) -> None:
+    if os.name == "nt":
+        for stream in (sys.stdout, sys.stderr):
+            reconfigure = getattr(stream, "reconfigure", None)
+            if callable(reconfigure) and getattr(stream, "isatty", lambda: False)():
+                reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description="DDZ 网战实时 AI 指挥军师 (SPEC v1.2)")
     parser.add_argument(
         "--checkpoint",

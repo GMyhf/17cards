@@ -1,6 +1,7 @@
 """Local WSL/Windows capture and deterministic video sampling."""
 from __future__ import annotations
 
+import os
 import shutil
 import struct
 import subprocess
@@ -27,7 +28,7 @@ def parse_region(value: str | None) -> Rect | None:
 
 def video_frames(path: str, fps: int):
     win = PureWindowsPath(path)
-    if win.is_absolute() and win.drive.endswith(":") and not Path(path).is_file():
+    if os.name != "nt" and win.is_absolute() and win.drive.endswith(":") and not Path(path).is_file():
         path = str(Path("/mnt", win.drive[0].lower(), *win.parts[1:]))
     video = cv2.VideoCapture(path)
     try:
@@ -52,7 +53,7 @@ def video_frames(path: str, fps: int):
 def capture_command(region):
     shell = shutil.which("powershell.exe")
     if not shell:
-        raise OSError("找不到 Windows PowerShell，请从支持 Windows 互操作的 WSL2 启动")
+        raise OSError("找不到 Windows PowerShell，请在 Windows 或支持 Windows 互操作的 WSL2 中启动")
     script = Path(__file__).with_name("capture.ps1").read_text(encoding="ascii")
     coords = ",".join(map(str, region or (0, 0, 0, 0)))
     return [shell, "-NoProfile", "-NonInteractive", "-Command", script + f"\n[TableCapture]::Run({coords})"]

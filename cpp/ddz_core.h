@@ -131,7 +131,7 @@ struct SplitMix64 {
     }
     // Unbiased integer in [0, bound)
     uint64_t uniform(uint64_t bound) noexcept {
-        uint64_t threshold = (-bound) % bound;
+        uint64_t threshold = (0ULL - bound) % bound;
         while (true) {
             uint64_t r = next();
             if (r >= threshold) return r % bound;

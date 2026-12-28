@@ -28,8 +28,8 @@ uint32_t cost(const ActionRec& a) {
     const bool pair = a.kind == ACT_PAIR;
     const bool low = a.main <= 8;
     const bool ordinary = a.kind != ACT_BOMB && a.kind != ACT_ROCKET;
-    return (1u << 25) | (ordinary << 20) | ((single && low) << 15)
-           | ((pair && low) << 10) | (single << 5) | pair;
+    return (1u << 25) | (uint32_t(ordinary) << 20) | (uint32_t(single && low) << 15)
+           | (uint32_t(pair && low) << 10) | (uint32_t(single) << 5) | uint32_t(pair);
 }
 
 struct Move {
