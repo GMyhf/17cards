@@ -185,12 +185,12 @@ bash tools/best.sh --video "/path/to/replay.mp4"
 
 ## 自博弈训练（进阶）
 
-如需从零训练或微调模型，请根据本机 CPU 线程数与显卡显存修改 `configs/local_5080.yaml`（或复制一份）后运行。`--arch` 支持 `large_v1` 和 `small_v1`：
+如需从零训练或微调模型，请根据本机 CPU 线程数与显卡显存修改 `configs/train_default.yaml`（或复制一份）后运行。`--arch` 支持 `large_v1` 和 `small_v1`：
 
 ```bash
 # 经典底座自博弈训练（支持 --resume 断点续训）
 python -m ddz.cli.train \
-  --config configs/local_5080.yaml \
+  --config configs/train_default.yaml \
   --rule classic_rob_v1 \
   --arch large_v1 \
   --run-dir runs/my_run

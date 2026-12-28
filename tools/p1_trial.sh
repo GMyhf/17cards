@@ -39,7 +39,7 @@ if [[ ! -f $start || ! -r $start ]]; then echo "无法读取起点 $start" >&2; 
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 hours=$("$python_bin" -c 'import sys; print(int(sys.argv[1])/60)' "$minutes")
 cmd=("$python_bin" -u -m ddz.cli.train --arch large_v1 --rule classic_rob_v1
-     --config configs/local_5080.yaml --device cuda --no-compile --resume "$start"
+     --config configs/train_default.yaml --device cuda --no-compile --resume "$start"
      --max-hours "$hours" --eval-interval 0 --archive-interval 0 --save-interval 2000
      "${flags[@]}")
 if (( preview )); then

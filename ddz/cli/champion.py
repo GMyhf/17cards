@@ -128,7 +128,7 @@ def train_stage(root, state):
     path = Path(tempfile.mkdtemp(prefix=f'stage{i:02d}-', dir=root))
     stage = state['stages'][i]
     cmd = [sys.executable, '-u', '-m', 'ddz.cli.train', '--device', 'cuda', '--arch', 'large_v1',
-           '--rule', ch.RULE, '--config', 'configs/local_5080.yaml', '--cuda-graphs',
+           '--rule', ch.RULE, '--config', 'configs/train_default.yaml', '--cuda-graphs',
            '--no-skip-forced', '--no-compile', '--deterministic', '--eval-interval', '0',
            '--archive-interval', '0', '--save-interval', '200', '--resume', str(source / ch.CKPT),
            '--run-dir', str(path)]

@@ -19,7 +19,7 @@ echo [DDZ] 提示: 可随时最小化本窗口，反重力可放心关闭；按�
 echo.
 
 wsl -d Ubuntu -- /root/.venvs/ddz/bin/python -u -m ddz.cli.train ^
-    --config configs/local_5080.yaml ^
+    --config configs/train_default.yaml ^
     --rule classic_rob_v1 ^
     --arch large_v1 ^
     --run-dir %RUN_DIR% ^

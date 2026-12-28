@@ -36,7 +36,7 @@ if ckpt["schema"] not in ("ddz_ckpt_v1.3", "ddz_ckpt_v1.4"):
     raise SystemExit("For matched trials use a P0/P1 training checkpoint. Resume P2 via ddz.cli.train.")
 print(ckpt["generation"]+int(sys.argv[2]))' "$start" "$gens")
 cmd=("$python_bin" -u -m ddz.cli.train --arch large_v1 --rule classic_rob_v1
-     --config configs/local_5080.yaml --device cuda --cuda-graphs --no-skip-forced
+     --config configs/train_default.yaml --device cuda --cuda-graphs --no-skip-forced
      --no-compile --deterministic --resume "$start" --max-gens "$end"
      --eval-interval 0 --archive-interval 0 --save-interval 500 "${flags[@]}")
 if (( preview )); then

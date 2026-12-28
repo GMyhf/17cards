@@ -190,8 +190,8 @@ def run_benchmark(args: argparse.Namespace) -> None:
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="DDZ 9950X3D + 5080 closed-loop throughput benchmark")
-    parser.add_argument("--config", type=str, default="configs/local_5080.yaml")
+    parser = argparse.ArgumentParser(description="DDZ closed-loop throughput benchmark")
+    parser.add_argument("--config", type=str, default="configs/train_default.yaml")
     parser.add_argument("--rule", choices=["classic_rob_v1", "dz_fixed_v1"], default="classic_rob_v1")
     parser.add_argument("--arch", choices=["large_v1", "small_v1", "unified_v1_small", "unified_v1"], default="large_v1")
     parser.add_argument("--seed", type=int, help="Torch model initialization seed")

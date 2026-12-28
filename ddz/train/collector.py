@@ -78,7 +78,7 @@ class CollectStats:
 
 
 class Collector:
-    """Single-process collector pairing C++17 EnvPool threads with compiled RTX 5080 BF16 inference."""
+    """Single-process collector pairing C++17 EnvPool threads with BF16 CUDA inference."""
 
     def __init__(
         self,

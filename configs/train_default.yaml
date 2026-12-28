@@ -1,5 +1,5 @@
-# Local Ryzen 9 9950X3D + RTX 5080 (16 GB) + WSL2 (24 GB) defaults (SPEC v1.2, throughput-tuned)
-# Benchmarked at ~35.8k valid rows/s (6.5x over v1.0-baseline) on RTX 5080 + 9950X3D CCD0.
+# Default single-machine CUDA self-play training config (SPEC v1.2, throughput-tuned)
+# Adjust num_threads, envs_per_thread, episodes_per_gen_init, and vram_budget_gib to match your hardware.
 # Note: compile stays false by default because dynamic CSR + variable-H GRU triggers Inductor
 # recompilations on PyTorch 2.11 (9.6k vs 35.8k row/s); zero-sync GPU-resident eager + H-bucketed
 # cuDNN GRU + fused AdamW delivers full throughput with zero warmup delay.

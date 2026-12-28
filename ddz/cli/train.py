@@ -550,7 +550,7 @@ def train_main(args: argparse.Namespace) -> None:
 
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="DDZ SPEC v1.2 MC-PPO self-play trainer")
-    parser.add_argument("--config", type=str, default="configs/local_5080.yaml")
+    parser.add_argument("--config", type=str, default="configs/train_default.yaml")
     parser.add_argument("--rule", choices=["classic_rob_v1", "dz_fixed_v1"], default="classic_rob_v1")
     parser.add_argument("--arch", choices=["large_v1", "small_v1"], default="large_v1")
     parser.add_argument("--play-head", type=str, default=None)

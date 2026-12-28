@@ -817,7 +817,7 @@ def main():
     p.add_argument('--p53', type=Path, required=True)
     p.add_argument('--champ139533', type=Path, default=Path('runs/p5-2/p5-139533/policy_latest.pt'))
     p.add_argument('--champ157241', type=Path, default=Path('runs/p5-4/p5-157241/policy_latest.pt'))
-    p.add_argument('--config', type=Path, default=Path('configs/local_5080.yaml'))
+    p.add_argument('--config', type=Path, default=Path('configs/train_default.yaml'))
     p.add_argument('--out', type=Path, required=True)
     p.add_argument('--hours', type=float, default=1.)
     p.add_argument('--lr', type=float)
