@@ -202,6 +202,129 @@ P6 统一网络的蒸馏冷启动与参考 KL 锚点强化学习流程见 [ddz/c
 
 ## 系统架构与目录结构
 
+### 系统总体架构
+
+```mermaid
+flowchart TB
+    subgraph UI["1. 交互与接入层 (CLI / Vision)"]
+        direction LR
+        MANUAL["手动录牌终端 (advisor.bat / best.sh)"]
+        VISION["Windows 画面读牌 (advisor_cv.bat / ddz.vision)"]
+        REPLAY["离线视频回放 (--video)"]
+    end
+
+    subgraph ADVISOR["2. 实时决策与调度层 (ddz/cli/advisor.py)"]
+        direction TB
+        TRACKER["公共牌桌状态机 (Table / Rule classic_rob_v1)"]
+        ACTIVE["模型版本与回退管理 (runs/advisor/active.json)"]
+        FAST["CPU 纯策略推理 (PolicyOnly FP32, ~2.5 ms)"]
+        CLOSING["确定性收尾过滤 (certified.py / forced_v1, ~0.2 ms)"]
+        WATCHDOG["CUDA 3秒搜索守护进程 (TimedSearch / watchdog.py)"]
+    end
+
+    subgraph SEARCH["3. 自适应搜索管线 (ddz/search/)"]
+        direction LR
+        BELIEF["隐牌世界采样 (sampler.py -> belief_dp.cc)"]
+        CAND["候选动作筛选 (candidates.py)"]
+        ROLLOUT["批量策略续打 (rollout.py -> batched_rollout.cc)"]
+        ENDGAME["残局精确求解 (endgame.py -> alphabeta.cc)"]
+    end
+
+    subgraph CPP["4. C++17 核心与搜索引擎扩展 (cpp/)"]
+        direction LR
+        CORE["_ddz_cpp (牌型 moves.cc / 叫抢 auction.cc / 计分 score.cc / 线程池 env_pool.cc)"]
+        SCORE["_ddz_search_cpp (closing.cc / belief_dp.cc / hand_plan.cc / batched_rollout.cc / alphabeta.cc)"]
+    end
+
+    subgraph TRAIN["5. 离线训练、评测与晋级闭环 (ddz/train/ & ddz/eval/)"]
+        direction LR
+        SAMPLER["GPU 常驻零同步采样器 (collector.py / env_pool)"]
+        LEARNER["蒸馏冷启动 + MC-PPO + 参考KL锚点 (distill_unified / train_unified)"]
+        ARENA["复式盲测竞技场 (vs PerfectDou / DouZero-ADP / DouZero-WP)"]
+    end
+
+    MANUAL --> TRACKER
+    VISION --> TRACKER
+    REPLAY --> TRACKER
+
+    TRACKER --> FAST
+    TRACKER --> WATCHDOG
+    ACTIVE -.->|"加载现役权重 / 故障回退"| FAST
+    ACTIVE -.->|"加载现役权重"| WATCHDOG
+
+    FAST --> CLOSING
+    WATCHDOG --> BELIEF
+    BELIEF --> CAND
+    CAND --> ROLLOUT
+    CAND --> ENDGAME
+    ROLLOUT --> CLOSING
+    ENDGAME --> CLOSING
+
+    TRACKER --> CORE
+    CLOSING --> SCORE
+    BELIEF --> SCORE
+    ROLLOUT --> SCORE
+    ENDGAME --> SCORE
+
+    CORE --> SAMPLER
+    SAMPLER --> LEARNER
+    LEARNER --> ARENA
+    ARENA -.->|"盲测验收通过后发布"| ACTIVE
+```
+
+### P6-5 8h 统一网络（`unified_v1`）与单步决策数据流
+
+```mermaid
+flowchart LR
+    subgraph OBS["输入观测 (ActorBatch + CSR Legal)"]
+        CARDS["7x15 牌张平面 + 逐张一元计数编码"]
+        PUB["109维公共状态 + 剩余张数位编码"]
+        HIST["完整公共出牌历史序列"]
+        LEGAL["变长合法动作 CSR + 动作后残手 rem_feat"]
+    end
+
+    subgraph NET["P6-5 8h 统一网络 (11.4M 部署参数)"]
+        GRU["增量历史编码器 (GruFullHistory 256)"]
+        TRUNK["共享残差主干 (RoleTrunk: 768维 x 8 Pre-LN ResBlock)"]
+        FILM["角色条件化调制 (Landlord/Farmer FiLM Affine)"]
+        PLAY["统一出牌头 (UnifiedPlayHead: hand_after_unified_counts)"]
+        BID["叫抢/加倍头 (BidHead: CALL/ROB/DOUBLE)"]
+    end
+
+    subgraph AUX["仅训练期外挂头 (导出 PolicyOnly 自动剥离)"]
+        CRITIC["中心化评论家 (CentralizedCritic, 85-bin 分布价值)"]
+        BHEAD["隐牌信念头 (BeliefHead)"]
+        PHEAD["农民队友意图头 (PartnerHead: 持牌/控张/下步牌型)"]
+    end
+
+    subgraph OUT["推理输出"]
+        LOGITS["统一 FP32 Logits (出牌与叫抢无分支合并)"]
+        CERT["forced_v1 公开信息必胜证明 (closing_moves)"]
+        ACT["最终推荐动作"]
+    end
+
+    HIST --> GRU
+    CARDS --> TRUNK
+    PUB --> TRUNK
+    GRU --> TRUNK
+    TRUNK --> FILM
+
+    FILM --> PLAY
+    LEGAL --> PLAY
+    FILM --> BID
+
+    FILM -.->|"训练期反向传播"| CRITIC
+    FILM -.->|"训练期反向传播"| BHEAD
+    FILM -.->|"训练期反向传播"| PHEAD
+
+    PLAY --> LOGITS
+    BID --> LOGITS
+    LOGITS --> CERT
+    CERT --> ACT
+```
+
+### 核心模块与目录结构
+
 1. **C++17 规则与搜索引擎（`cpp/`）**
    - `_ddz_cpp`：牌型生成、叫/抢地主与加倍状态机、倍率结算、多线程环境池（`env_pool.cc`）。
    - `_ddz_search_cpp`：隐牌信念 DP（`belief_dp.cc`）、批量模拟续打（`batched_rollout.cc`）、手牌规划与公开信息确定性收尾证明（`hand_plan.cc`, `closing.cc`）、Alpha-Beta 残局求解（`alphabeta.cc`）。
