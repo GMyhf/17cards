@@ -1,70 +1,233 @@
 # 17cards (`ddz`)
 
-基于 **C++17 + PyTorch** 构建的单机高吞吐三人斗地主 AI 系统（`classic_rob_v1` 经典抢地主 + 加倍规则），在本地 WSL2 GPU 环境下完成训练、评测与实战部署。
+斗地主是流行于中国的一种扑克游戏。在与朋友打斗地主时，我们经常想知道怎么出牌更优。本项目利用AI系统提供了出牌的参考建议，用于交流和学习。请勿用于其他用途。
 
-> 注：本仓库仅托管核心代码、C++17 引擎、配置、测试与阶段实验报告。模型权重（`*.pt`）、训练目录（`runs/`）与第三方基线（`third_party/`）均已通过 `.gitignore` 排除。
+---
+
+本项目是基于 **C++17 + PyTorch** 构建的单机三人斗地主 AI 系统（`classic_rob_v1` 经典叫/抢地主与加倍规则），包含完整的规则与搜索引擎、统一深度神经网络训练框架，以及支持手动录牌与画面识别的实时出牌建议工具。
+
+> 注：本仓库仅托管源码、C++17 引擎、配置、测试与实验报告；模型权重（`*.pt`）、训练产物（`runs/`）与外部基线（`third_party/`）均已通过 `.gitignore` 排除。预训练权重请前往 [GitHub Releases](https://github.com/aimaqi/17cards/releases) 下载。
 
 ---
 
 ## 核心特性
 
-- **强外部实战基准**：在 **851,968 桌**（16,384 副全新隔离保留牌）纯策略盲测中，现役模型 **P5-3** 在不开启 3 秒搜索的情况下，于统一叫抢与自由叫抢两种协议下均显著击败 **DouZero-ADP**、**DouZero-WP** 与 **PerfectDou-public**（Holm 校正单侧 $p = 0.0003$）。
-- **单机高吞吐自博弈训练**：C++17 多线程环境池 + 零同步 GPU 常驻自博弈管道 + 32 对齐分桶 GRU（`H-bucketed cuDNN GRU`）+ Fused AdamW，在单卡 GPU 上训练吞吐约 **35.7k valid rows/s**。
-- **实时对局军师**：提供 Windows 一键启动脚本 `advisor.bat` 与 WSL 启动脚本 `tools/best.sh`；纯策略单步仅需数毫秒 CPU 推理，开启 3 秒自适应搜索（`adaptive3`）时在单卡 GPU 上实测 P50 **0.92 s**、P95 **1.44 s**、最慢 **1.72 s**、零超时。
-- **完备工程保障**：确定性断点续训、预步长 KL 守卫、C++ 残局连出/Alpha-Beta 求解器，以及 40+ 个单元测试套件覆盖规则、拍卖、搜索、合作与 CLI 交互。
+- **统一大模型架构（`unified_v1` / P6-5 8h）**：11.4M 部署参数的单一共享主干（768 维 8 层残差块 + 256 维增量公共历史 GRU + 角色条件化调制 + 逐张牌数一元编码），无需堆叠外挂专家模型；训练期配备隐牌分布与队友意图辅助头（导出部署时自动剥离，零推理开销）。
+- **零手工阈值确定性收尾（`forced_v1`）**：推理期叠加纯数学公开信息充分必胜证明（C++17 `closing.cc`），CPU 附加耗时约 0.2 ms，无任何人为启发式出牌阈值。
+- **高水平外部盲测表现**：在 **1,622,016 桌（16,384 副全新隔离盲牌）** 纯策略盲测中，**不开启 3 秒搜索**即在统一叫抢与自由叫抢两种协议下全面显著击败 **DouZero-ADP**、**DouZero-WP** 与 **PerfectDou-public**（Holm 单侧 $p = 0.0003$）。
+- **低延迟实时辅助**：CPU 纯策略单步推理仅约 **2.5 ms**；配合 CUDA 开启 `--gpu-search`（3 秒预算自适应蒙特卡洛搜索 `adaptive3` + 独立守护进程）时，典型响应约 **0.3 s**，零超时并支持自动降级回退。
+- **多形态交互**：支持 Linux / Windows（WSL2）终端快捷录牌，以及 Windows 下的游戏画面自动读牌（`advisor_cv.bat`）。
 
 ---
 
-## 外部盲测成绩（P5-3 纯策略）
+## 外部盲测成绩（P6-5 8h，纯策略）
 
-测试条件：版本 `main@18def9e`，规则 `classic_rob_v1`，FP32 纯策略推理（**未开启 3 秒搜索**），16,384 副全新隔离种子，每组 6 桌全角色轮换复式记分，结果全部经逐手重放校验。数值为平均结算原分差及 95% 种子簇 Bootstrap 置信区间（正数代表我方领先）：
+测试条件：规则 `classic_rob_v1`，FP32 纯策略推理（**未开启 3 秒搜索**），16,384 副全新隔离盲牌（共 1,622,016 桌），每副 3 个焦点席正反 6 桌轮换复式记分，全部对局均经逐手重放验证。数值为平均结算原分差及 95% 种子簇 Bootstrap 置信区间（正值表示我方领先），完整报告见 [P6-5-PROMOTION.md](P6-5-PROMOTION.md)：
 
-| 对手 | 统一叫抢（纯出牌） | 自由叫抢（含原生叫抢/加倍） | Holm 单侧 $p$ |
-| :--- | ---: | ---: | ---: |
-| **三家等权均值** | **+0.1901** `[+0.1741, +0.2061]` | **+0.6358** `[+0.5981, +0.6747]` | — |
-| **vs DouZero-ADP** | **+0.1854** `[+0.1626, +0.2079]` | **+0.6577** `[+0.6056, +0.7113]` | `0.0003` |
-| **vs DouZero-WP** | **+0.3119** `[+0.2886, +0.3354]` | **+0.7742** `[+0.7296, +0.8194]` | `0.0003` |
-| **vs PerfectDou-public** | **+0.0729** `[+0.0494, +0.0977]` | **+0.4754** `[+0.4255, +0.5258]` | `0.0003` |
-
-### 相对 PerfectDou-public 的分项诊断（统一叫抢）
-
-- **优势区间**：地主位净分 **`+0.1783`** `[+0.0901, +0.2673]`；按三家总余牌拆分，**中盘（19–36 张）贡献 `+0.0502`**（约占全部纯出牌优势的 69%），残局（1–18 张）贡献 `+0.0116`。
-- **已知短板（P6 重点攻关）**：双农同时替换时，农民一方胜率偏低 **`-1.42%`**（靠负局少丢分使双农每人净分为 `+0.0395`）；开局阶段（37–54 张）整体基本打平（`+0.0111`）。
+| 对手 | 统一叫抢（`8h + forced_v1`） | 统一叫抢（`8h` 裸网络） | 自由叫抢（`8h` 含原生叫抢/加倍） | 绝对领先 Holm $p$ |
+| :--- | ---: | ---: | ---: | ---: |
+| **三家等权均值** | **+0.2143** `[+0.1972, +0.2319]` | **+0.2107** `[+0.1938, +0.2283]` | **+0.7124** `[+0.6779, +0.7485]` | — |
+| **vs PerfectDou-public** | **+0.0890** `[+0.0646, +0.1141]` | **+0.0842** `[+0.0600, +0.1092]` | **+0.5502** `[+0.5052, +0.5971]` | `0.0003` |
+| **vs DouZero-ADP** | **+0.2028** `[+0.1784, +0.2273]` | **+0.2006** `[+0.1761, +0.2251]` | **+0.7289** `[+0.6883, +0.7712]` | `0.0003` |
+| **vs DouZero-WP** | **+0.3511** `[+0.3219, +0.3803]` | **+0.3474** `[+0.3183, +0.3766]` | **+0.8582** `[+0.8119, +0.9067]` | `0.0003` |
 
 ---
 
-## 系统架构
+## 环境要求与支持平台
 
-1. **规则引擎与 C++17 核心（`cpp/`）**
+| 平台 | 支持情况 | 说明 |
+| :--- | :--- | :--- |
+| **Linux**（推荐 Ubuntu 22.04 / 24.04+） | 原生完整支持 | 支持编译、纯策略/GPU 搜索军师、视频回放、评测与自博弈训练 |
+| **Windows 10 / 11**（经由 WSL2 Ubuntu） | 完整支持 | 通过 WSL2 运行引擎与模型，支持 `advisor.bat` 手动录牌及 `advisor_cv.bat` 实时窗口读牌 |
+
+- **软件依赖**：Python 3.11+、CMake ≥ 3.18、C++17 编译器（GCC / G++）、PyTorch 2.7+。
+- **硬件要求**：
+  - **纯策略出牌建议**：仅需普通 x86_64 CPU 即可毫秒级运行，无需独立显卡；
+  - **启用 `--gpu-search`（3 秒自适应搜索）或自博弈训练**：需要支持 CUDA 的 NVIDIA 显卡及对应驱动。
+
+---
+
+## 部署指南
+
+### 1. 准备运行环境
+
+#### Linux（Ubuntu / Debian）
+
+```bash
+# 1. 安装基础编译与 Python 工具
+sudo apt update
+sudo apt install -y git build-essential cmake python3-venv python3-dev
+
+# 2. 克隆仓库并创建虚拟环境
+git clone https://github.com/aimaqi/17cards.git
+cd 17cards
+python3 -m venv .venv
+source .venv/bin/activate
+
+# 3. 安装 PyTorch（纯 CPU 推理可安装 CPU 版；需要 --gpu-search 或训练请按 PyTorch 官网安装 CUDA 版）
+pip install --upgrade pip
+pip install torch
+
+# 4. 安装本项目依赖（如需画面/视频识别可改用 ".[vision]"，需跑测试可加 dev）
+pip install -e ".[dev]"
+```
+
+#### Windows 10 / 11（WSL2 Ubuntu）
+
+1. 在 PowerShell（管理员）中安装并初始化 WSL2 Ubuntu：
+   ```powershell
+   wsl --install -d Ubuntu
+   ```
+   *(若需要使用 `--gpu-search` 或训练，只需在 Windows 宿主机安装新版 NVIDIA 显卡驱动即可自动透传至 WSL2，无需在 Ubuntu 内单独安装显卡驱动。)*
+2. 打开 Ubuntu 终端，进入本项目目录（例如 `/mnt/c/path/to/17cards`），按上方 **Linux** 步骤完成虚拟环境创建、依赖安装与 C++ 编译。
+3. 如使用 Windows 一键脚本 `advisor.bat` / `advisor_cv.bat`：
+   - 脚本默认调用 Ubuntu 内的 `/root/.venvs/ddz/bin/python`，若你的虚拟环境在其他路径，请提前设置环境变量 `DDZ_PYTHON`（例如 `set DDZ_PYTHON=/home/<user>/17cards/.venv/bin/python`）或直接用上述虚拟环境路径创建。
+   - 若要使用 `advisor_cv.bat` 自动读牌，请在虚拟环境中安装视觉可选依赖：`pip install -e ".[vision]"`。
+
+### 2. 编译 C++17 核心与搜索扩展
+
+在项目根目录激活虚拟环境后执行：
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+```
+
+编译完成后，会在 `ddz/` 目录下生成 `_ddz_cpp*.so` 与 `_ddz_search_cpp*.so`。运行核心单元测试验证安装是否成功：
+
+```bash
+pytest tests/test_rules.py tests/test_unified.py tests/test_unified_closing.py
+```
+
+### 3. 下载预训练模型权重
+
+前往 [GitHub Releases](https://github.com/aimaqi/17cards/releases) 下载最新版本的权重文件（推荐 **`v0.6.0`** 中的 `ddz-p6-5-8h-policy.pt`，可对照同页 `SHA256SUMS.txt` 校验完整性）：
+
+- **方式 A（最简启动，直接指定权重路径）**：
+  ```bash
+  # CPU 纯策略自检
+  python -m ddz.cli.advisor --checkpoint /path/to/ddz-p6-5-8h-policy.pt --check-model
+  # 启动 CPU 纯策略实时建议
+  python -m ddz.cli.advisor --checkpoint /path/to/ddz-p6-5-8h-policy.pt
+  # 启动 CUDA 3 秒自适应搜索
+  python -m ddz.cli.advisor --checkpoint /path/to/ddz-p6-5-8h-policy.pt --gpu-search
+  ```
+
+- **方式 B（配置为默认推荐版并开启 `forced_v1` 确定性收尾，支持直接双击 `advisor.bat` / `advisor_cv.bat`）**：
+  1. 将下载的 `ddz-p6-5-8h-policy.pt` 放入 `runs/advisor/` 并以其完整 SHA-256 命名：
+     ```bash
+     mkdir -p runs/advisor
+     cp /path/to/ddz-p6-5-8h-policy.pt \
+       runs/advisor/5e482dc6c5d3651cd63e7d4993c0836e9cb3b837c0aa0c12bae4954bc14380be.pt
+     ```
+  2. 新建 `runs/advisor/active.json`：
+     ```json
+     {
+       "schema": "ddz_advisor_v2",
+       "stage": "P6-5 8h",
+       "policy_sha256": "5e482dc6c5d3651cd63e7d4993c0836e9cb3b837c0aa0c12bae4954bc14380be",
+       "closing_mode": "forced_v1",
+       "fallback": "runs/p5-2/release/e2d14a336250e8c64fde35579b6eb21d54f1b31e0c0ab0a23587c9c778d2ced4.pt"
+     }
+     ```
+  3. 核对加载状态：
+     ```bash
+     bash tools/best.sh --check-model
+     bash tools/best.sh --gpu-search --check-model
+     ```
+
+---
+
+## 使用说明
+
+### 启动方式一览
+
+| 使用方式 | Windows 命令行 / 批处理 | Linux / WSL 项目根目录 |
+| :--- | :--- | :--- |
+| 手动录牌（CPU 纯策略） | `advisor.bat` | `bash tools/best.sh` |
+| 手动录牌（CUDA 3 秒搜索） | `advisor.bat --gpu-search` | `bash tools/best.sh --gpu-search` |
+| 画面自动读牌（CPU 纯策略） | `advisor_cv.bat` | `bash tools/best.sh --screen` |
+| 画面自动读牌（CUDA 3 秒搜索） | `advisor_cv.bat --gpu-search` | `bash tools/best.sh --screen --gpu-search` |
+
+*(任意命令追加 `--check-model` 可仅检查模型与设备状态后退出；若未配置 `runs/advisor/active.json`，可通过 `DDZ_CHECKPOINT=/path/to/model.pt` 指定权重。)*
+
+### 手动录牌快捷输入
+
+- 牌面简写：`0` / `T` / `10` 表示 `10`，`X` 表示小王，`D` 表示大王；
+- 常用控制：`undo` 撤回上一步，`r` 热重载模型，`exit` 退出（单敲 `q` / `Q` 会正常出单张 Q，不会误退出）。
+
+### Windows 游戏画面自动读牌（`advisor_cv.bat`）
+
+在 Windows 上运行 **`advisor_cv.bat`**（或 `advisor_cv.bat --gpu-search`），等待终端提示「画面识别已开启」后再开始发牌。保持 16:9 游戏窗口完整无遮挡可见，并将终端放在一旁即可。程序仅截取可见窗口做本地识别，不保存截图，也不代点游戏按钮，仅在轮到你操作时于终端输出参考建议。
+
+```bash
+# Windows + WSL 实时取图（默认每秒采样 10 帧，连续两帧确认）
+bash tools/best.sh --screen
+# 若无法自动定位窗口，可手动指定含标题栏的屏幕物理像素区域 (X,Y,W,H)
+bash tools/best.sh --screen --region 84,148,1440,810
+# 离线视频回放验证（Linux / WSL 均可用）
+bash tools/best.sh --video "/path/to/replay.mp4"
+```
+
+座位约定：你在下方（0），右侧为下家（1），左侧为上家（2）。实时模式下若识别漏帧或有误，可直接在终端输入指令纠偏：
+
+| 情况 | 命令 |
+| :--- | :--- |
+| 暂停、恢复、清空本局、退出 | `pause`、`go`、`reset`、`exit` |
+| 补录开局（如 `1` 表示下家首叫） | `start 1 22AKQQ99776663333` |
+| 补录叫/抢地主 | `1` 表示是，`0` 表示否 |
+| 补录底牌或三家加倍（你/下家/上家） | 例如底牌 `744`，加倍 `100` 表示仅你加倍 |
+| 补录某家出牌 | 输入 `QQ`、`TTT77` 等牌面，`p` 表示不出 |
+
+> 说明：当前视觉识别模板面向普通叫/抢与普通加倍模式（未覆盖超级加倍、明牌等变体）；建议从发牌前开启以完整跟踪出牌历史。
+
+---
+
+## 自博弈训练（进阶）
+
+如需从零训练或微调模型，请根据本机 CPU 线程数与显卡显存修改 `configs/` 中的超参配置后运行：
+
+```bash
+# 经典底座自博弈训练（支持 --resume 断点续训）
+python -m ddz.cli.train \
+  --config configs/<your_config>.yaml \
+  --rule classic_rob_v1 \
+  --arch unified_v1 \
+  --run-dir runs/my_unified_run
+```
+
+P6 统一网络的蒸馏冷启动与参考 KL 锚点强化学习流程见 [ddz/cli/distill_unified.py](ddz/cli/distill_unified.py) 与 [ddz/cli/train_unified.py](ddz/cli/train_unified.py)。
+
+---
+
+## 系统架构与目录结构
+
+1. **C++17 规则与搜索引擎（`cpp/`）**
    - `_ddz_cpp`：牌型生成、叫/抢地主与加倍状态机、倍率结算、多线程环境池（`env_pool.cc`）。
-   - `_ddz_search_cpp`：信念动态规划（`belief_dp.cc`）、批量模拟续打（`batched_rollout.cc`）、手牌规划与连出检测（`hand_plan.cc`, `closing.cc`）、Alpha-Beta 残局求解（`alphabeta.cc`）。
-2. **神经网络（`ddz/nn/`，`large_v1`）**
-   - 训练参数量约 **3.01M**（部署约 **2.68M**）。
-   - 结构包含手牌与公共信息编码器、增量式公共历史 GRU 编码器、变长合法动作 CSR 评分头，以及价值与对手手牌信念辅助头。
-3. **训练框架（`ddz/train/`）**
-   - Monte-Carlo PPO + 历史快照/锚点联赛池 + 均分 Minibatch + 预步长 KL 早停 + Cosine LR 衰减。
-   - 详见架构书 [SPEC.md](SPEC.md) 与阶段实验记录 `P0-RESULTS.md` ~ `P5-SELFPLAY.md`。
-
----
-
-## 目录结构
+   - `_ddz_search_cpp`：隐牌信念 DP（`belief_dp.cc`）、批量模拟续打（`batched_rollout.cc`）、手牌规划与公开信息确定性收尾证明（`hand_plan.cc`, `closing.cc`）、Alpha-Beta 残局求解（`alphabeta.cc`）。
+2. **神经网络（`ddz/nn/`）**
+   - 现役主架构 `unified_v1`（[unified.py](ddz/nn/unified.py)、[partner.py](ddz/nn/partner.py)）：共享残差主干 + 角色 FiLM 调制 + 增量 GRU 历史编码 + 逐张牌数一元编码 + 变长合法动作 CSR 评分头，导出参数约 **11.4M**。
+   - 推理期可选纯数学收尾封装 [certified.py](ddz/nn/certified.py)（`forced_v1`）。
+3. **训练与评测体系（`ddz/train/`、`ddz/eval/`）**
+   - 零同步 GPU 常驻采样器、MC-PPO、Critic 预热、参考策略 KL 锚点正则、确定性断点续训，以及复式竞技场与 DouZero / PerfectDou 评测适配器。
 
 ```text
 17cards/
 ├── cpp/                # C++17 核心规则引擎、多线程环境池与残局/搜索扩展
 ├── ddz/
-│   ├── cli/            # 训练入口 (train.py)、实时军师 (advisor.py)、评测与分析工具
-│   ├── env/            # 规则封装、C++ 桥接与动作编解码
-│   ├── eval/           # 复式竞技场、DouZero / PerfectDou 对战接口
-│   ├── nn/             # large_v1 网络、历史 GRU 与推理加速
-│   ├── obs/            # 状态观测与历史特征构造
-│   ├── search/         # 自适应搜索、批量模拟续打与残局求解
-│   └── train/          # GPU 常驻采样器、MC-PPO 学习器与联赛池
-├── configs/            # 本地训练超参配置 (超参配置)
-├── tools/              # 现役军师启动脚本 (best.sh) 与阶段训练脚本
-├── tests/              # 规则、训练、搜索、残局与 CLI 单元测试
-├── advisor.bat         # Windows 一键启动实时对局军师
-├── train.bat           # Windows 一键启动 / 断点续训
+│   ├── cli/            # 实时军师 (advisor.py)、推荐管理 (recommended.py)、训练与评测入口
+│   ├── env/            # 规则封装、C++ 桥接、公开牌桌跟踪与动作编解码
+│   ├── eval/           # 复式竞技场与外部基线评测接口
+│   ├── nn/             # unified_v1 统一网络、确定性收尾封装、历史 GRU 与推理导出
+│   ├── obs/            # 状态观测与 CSR 特征构造
+│   ├── search/         # 自适应搜索 (adaptive3)、批量续打与超时守护进程
+│   ├── train/          # GPU 采样器、MC-PPO、蒸馏与参考 KL 锚点学习器
+│   └── vision/         # Windows 屏幕取图与牌面字形识别模块
+├── configs/            # 架构、搜索与训练超参配置
+├── tools/              # 军师启动脚本 (best.sh)、字形模板构建工具等
+├── tests/              # 420+ 项规则、训练、搜索、收尾与视觉单元测试
+├── advisor.bat         # Windows 手动录牌启动脚本
+├── advisor_cv.bat      # Windows 画面识别自动读牌启动脚本
 ├── CMakeLists.txt      # C++17 / pybind11 构建配置
 ├── pyproject.toml      # Python 包与依赖定义
 └── SPEC.md             # 系统架构设计书
@@ -72,100 +235,10 @@
 
 ---
 
-## 快速开始
+## 演进里程碑
 
-### 1. 环境准备（WSL2 Ubuntu + CUDA）
-
-建议 Python 3.11+、PyTorch 2.7+（CUDA）、CMake 与 C++17 编译器：
-
-```bash
-python3 -m venv /root/.venvs/ddz
-source /root/.venvs/ddz/bin/activate
-pip install -e ".[dev]"
-```
-
-构建 C++17 扩展（`_ddz_cpp` 与 `_ddz_search_cpp`）：
-
-```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j
-```
-
-### 2. 运行测试
-
-```bash
-pytest tests/test_rules.py tests/test_training.py
-```
-
-### 3. 启动实时对局军师
-
-在持有已验收模型权重的前提下：
-
-- **Windows**：双击或运行 `advisor.bat`
-- **WSL / Linux**：
-  ```bash
-  bash tools/best.sh
-  # 检查默认模型状态
-  bash tools/best.sh --check-model
-  # 启用 GPU + 3 秒自适应搜索（需 CUDA）
-  bash tools/best.sh --device cuda --search-profile adaptive3
-  ```
-
-快捷牌面与控制指令：
-- `0` / `T` / `10` 表示 `10`，`X` 表示小王，`D` 表示大王；
-- `undo` 撤回上一步，`r` 重新加载，`exit` 退出（单敲 `q` / `Q` 会正常出单张 Q，不会误退出）。
-
-#### 从游戏画面自动读牌
-
-在 Windows 上双击 **`advisor_cv.bat`**。等终端显示「画面识别已开启」再开始发牌。保持录屏同款的 16:9 欢乐斗地主 PC 窗口完整可见，将终端放在牌桌旁。程序通过 Windows 截取可见窗口，在 WSL 内识别，不保存截图，也不代点按钮。它按画面中的**实际操作**更新局面，轮到你时在终端显示建议。原先的 `advisor.bat` 仍可手动录牌。
-
-项目当前的 WSL 环境已安装 OpenCV。新环境请额外安装 `pip install -e ".[vision]"`。从项目根目录也可以直接运行以下命令。
-
-```bash
-# Windows 实时取图，默认每秒采样 10 帧，连续两帧确认
-bash tools/best.sh --screen
-# 如果无法自动定位，可指定含标题栏的完整窗口，单位为屏幕物理像素
-# 下面是录屏中的左上角 X、Y 和宽、高，实际位置可能不同
-bash tools/best.sh --screen --region 84,148,1440,810
-# 本地回放按视频时间打印动作与建议，支持 Windows 绝对路径
-bash tools/best.sh --video "cv/12月26日 (1).mp4"
-```
-
-右边是下家（1），左边是上家（2），你在下方（0）。实时模式遇到缺失操作时，可直接按终端提示补录。若识别错了，输入 `undo` 撤回并暂停，补录后用 `go` 恢复。每条命令输入后按回车。
-
-| 情况 | 命令 |
-| --- | --- |
-| 暂停、恢复、清空本局、退出 | `pause`、`go`、`reset`、`exit` |
-| 补录开局 | `start 1 22AKQQ99776663333` 表示下家首叫 |
-| 等待叫或抢 | `1` 表示是，`0` 表示否 |
-| 等待底牌或加倍 | 例如底牌 `744`，加倍 `100` 表示只有你加倍 |
-| 等待某家出牌 | 输入 `QQ`、`TTT77` 等牌面，`p` 表示不出，牌型有歧义时按提示选择编号 |
-
-识别范围以这段录屏的普通叫抢模式、字体和布局为准。识别不了时请保持窗口无遮挡，优先使用与录屏相同的 1440×810 窗口。建议从发牌前开始，缺少的历史无法仅靠中途截图还原。规则引擎只支持普通加倍，未覆盖超级加倍、明牌等变体。录屏没有展示抢地主成功或有人加倍的实际画面，这些文字组合仅做过合成测试。
-
-识别模板随代码提供，无需原视频。若要从同一份原始录屏重新提取字形，可运行 `python tools/build_vision_templates.py "cv/12月26日 (1).mp4"`。运行 `pytest tests/test_vision.py` 时，如果本地有该视频，还会核对流局、重发、叫抢、底牌、加倍以及第二局 25 个出牌或过牌动作。
-
-### 4. 启动自博弈训练
-
-- **Windows**：运行 `train.bat`（自动检测 `runs/classic_large_v1/ckpt_latest.pt` 进行断点续训）
-- **WSL / Linux**：
-  ```bash
-  python -m ddz.cli.train \
-    --config configs/<your_config>.yaml \
-    --rule classic_rob_v1 \
-    --arch large_v1 \
-    --run-dir runs/classic_large_v1
-  ```
-
----
-
-## 阶段里程碑与后续规划
-
-- **P0 – P2.6**：修复断点续训、PPO Minibatch 均衡与 KL 守卫；落地增量 GRU 与零同步 GPU 常驻训练管道；建立 DouZero / PerfectDou 外部评测体系。
-- **P3 – P5-3**：完成长程自博弈、Cosine 衰减与多角色/中盘专项优化，确立 **P5-3** 为当前默认现役版本。
-- **下一阶段（P6 规划）**：
-  1. 完成 3 秒搜索（4 桌 FP32 续打原型）对 PerfectDou 的小规模净分标定与真人实战采集；
-  2. 面向“双农胜率提升 + 开局决策强化”设计更大容量的端到端主干架构，充分释放单卡显存算力。
+- **P0 – P5-3**：完成 C++17 核心与搜索扩展、高吞吐 GPU 常驻训练管线与长程自博弈，建立 DouZero / PerfectDou 外部复式评测体系。
+- **P6-0 – P6-5**：升级至 11.4M 统一架构 `unified_v1`（消除外挂专家头），引入逐张计数一元编码、队友意图辅助监督、三轨均衡对手池与参考策略 KL 锚点，配合纯数学 `forced_v1` 收尾在 162 万桌盲测中全面超越 P5-3 及三大外部基线，并正式切换为默认现役版本（详见 [P6-5-PROMOTION.md](P6-5-PROMOTION.md)）。
 
 ---
 
