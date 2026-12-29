@@ -53,6 +53,37 @@ class VisionTable:
         self.ready = False
         self.warning = ""
         self.paused = False
+        self._watch()
+
+    def _watch(self):
+        """Start or restart the check for a play that was never read."""
+        self.lost = False
+        self.awaited = None
+        self.passed = 0
+        self.typed = True
+        self.ignore = None
+
+    def _missed(self, clock):
+        """Has the clock come round again without the awaited play being read?
+
+        A label stays until its seat is back on the clock, so reading it late is
+        fine. After that, the seat's next label belongs to a new round.
+        """
+        t = self.tracker
+        if t.phase != Phase.PLAY or clock is None:
+            return False
+        if self.awaited != len(t.hist):
+            self.awaited, self.passed = len(t.hist), 0
+        if self.typed:  # A manual entry can run ahead of the clock on screen.
+            self.typed, self.ignore = False, clock
+        if clock == self.ignore:
+            return False
+        self.ignore = None
+        step = (clock - t.current_seat) % 3
+        if step < self.passed:
+            return True
+        self.passed = step
+        return False
 
     def start(self, hand, first):
         self.tracker.start_classic_deal(_cards(hand), first)
@@ -60,6 +91,7 @@ class VisionTable:
         self.consumed = [None] * 3
         self.doubles = [None] * 3
         self.advised = False
+        self._watch()
         return f"新局  手牌 {hand}  首叫 {SEATS[first]}"
 
     def _bid(self, text):
@@ -172,7 +204,12 @@ class VisionTable:
                 if frame.prompt is not None:
                     self.warning = "未读到完整开局，等待下一局或输入 start 首叫座位 17张手牌"
                 return log
+            self.lost = self.lost or self._missed(frame.clock)
+            if self.lost:
+                self.warning = "有一手牌没有读到，已停止自动记录。请按顺序补录后输入 go，或等下一局"
+                return log
             self._advance(frame, log)
+            self._missed(frame.clock)  # Start watching the seat that is awaited now.
             if frame.prompt is not None and t.phase != Phase.DONE:
                 if t.phase != frame.prompt or (t.phase != Phase.DOUBLE and t.current_seat != 0):
                     self.warning = "画面已轮到你，缺少前面的操作"
@@ -206,6 +243,8 @@ class VisionTable:
         if cmd in ("pause", "go"):
             self.paused = cmd == "pause"
             self.previous = None
+            if cmd == "go":
+                self._watch()
             return ("已暂停识别，输入 go 继续  " if self.paused else "已恢复识别  ") + self.waiting()
         if cmd.startswith("start "):
             _, seat, cards = cmd.split()
@@ -240,4 +279,5 @@ class VisionTable:
         if t.phase == Phase.DOUBLE:
             t.reveal_bottom(_cards(cards))
             return "底牌 " + cards
+        self.typed = True
         return self._play("p" if text == "p" else cards, index or None)

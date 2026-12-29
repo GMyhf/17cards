@@ -118,6 +118,56 @@ def test_manual_fix_pauses_before_old_frame_can_be_applied():
     assert table.initial is None
 
 
+def _miss_a_play(table):
+    """下家 plays 44 unread, 上家 plays 88, we pass. The clock then returns to 下家."""
+    stable(table, hand=HAND, clock=1)
+    stable(table, hand=HAND, actions=(None, None, "88"), clock=0, prompt=Phase.PLAY)
+    assert table.warning and not table.ready
+    stable(table, hand=HAND, actions=("p", None, "88"), clock=1)
+
+
+def test_next_round_is_not_recorded_as_the_missed_play():
+    table = _playing()
+    _miss_a_play(table)
+    # Without the check, JJ and the pass fill the gap and advice follows on a wrong table.
+    stable(table, hand=HAND, actions=("p", "JJ", None), clock=2)
+    stable(table, hand=HAND, actions=(None, "JJ", "p"), clock=0, prompt=Phase.PLAY)
+    assert not table.ready and table.tracker.hand_sizes == [17, 20, 17]
+    assert table.lost and "补录" in table.warning
+    for cards in ("44", "88", "p", "JJ", "p"):
+        table.command(cards)
+    table.command("go")
+    stable(table, hand=HAND, actions=(None, "JJ", "p"), clock=0, prompt=Phase.PLAY)
+    assert table.ready and table.tracker.hand_sizes == [17, 16, 15]
+
+
+def test_missed_play_does_not_block_the_next_deal():
+    table = _playing()
+    _miss_a_play(table)
+    assert table.lost
+    stable(table, hand=FIRST, covered=True, prompt=Phase.CALL, clock=0)
+    assert not table.lost and table.ready
+
+
+def test_late_label_and_early_typing_are_not_missed_plays():
+    table = _playing()
+    stable(table, hand=HAND, clock=1)
+    stable(table, hand=HAND, actions=(None, "44", None), clock=2)
+    stable(table, hand=HAND, actions=(None, "44", None), clock=0, prompt=Phase.PLAY)
+    assert table.warning
+    # 上家's label only becomes readable after we have played.
+    after = HAND.replace("QQ", "")
+    stable(table, hand=after, actions=("QQ", None, "99"), clock=1)
+    assert not table.lost and table.tracker.hand_sizes == [15, 18, 15]
+    stable(table, hand=after, actions=("QQ", "p", "p"), clock=0, prompt=Phase.PLAY)
+    assert table.ready
+    # Our own play typed before clicking it: the clock on screen is still ours.
+    table.command("77")
+    stable(table, hand=after, actions=(None, "p", "p"), clock=0, prompt=Phase.PLAY)
+    stable(table, clock=1)
+    assert not table.lost
+
+
 def test_hand_difference_requires_stable_loss_and_next_clock():
     table = _playing()
     stable(table, hand=HAND, actions=(None, "44", "99"), clock=0, prompt=Phase.PLAY)
